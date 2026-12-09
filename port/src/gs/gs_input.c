@@ -23,6 +23,7 @@
 #include "ui.h"
 #include "presentation.h"
 
+
 int gPortOverlayOpen, gPortInputCapture, gPortChatTyping;
 extern int Port_Setting(const char *name, int def); /* plat_settings.c */
 extern void Port_SettingSave(const char *name, int value), Port_SettingsWrite(void);
@@ -217,6 +218,7 @@ int gPortTboTyping;
 static char sTboKeys[64];
 static unsigned sTboHead, sTboTail;
 static SDL_SpinLock sTboLock;
+static void zw_clipboard(void);
 static struct {
     float left, top, right, bottom;
     int active, clicked;
@@ -560,6 +562,11 @@ static void pads_refresh(void) {
     if(getenv("BT4_RENDER_TEST") != NULL)return;
 
     if (!sInit) {
+#ifdef _WIN32
+        if (Port_Setting("stuttering_fix", 0)) {
+            SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_DIRECTINPUT, "0", SDL_HINT_OVERRIDE);
+        }
+#endif
         SDL_InitSubSystem(SDL_INIT_GAMEPAD);
         SDL_AddGamepadMappingsFromFile("gamecontrollerdb.txt");
         sInit = 1;
@@ -1159,6 +1166,7 @@ void PortInput_Fresh(void) {
    The controllers' and the keys' state the game's thread reads is then never more than a millisecond old. */
 void PortInput_Pump(void) {
     SDL_PumpEvents();
+    zw_clipboard();
 }
 
 /* BT3_LAG_LOG (plat_stub.c, Port_LagMark): how old a press is when the game first reads it. An event watch notes
@@ -1193,6 +1201,108 @@ static void press_age(int socket, unsigned btn) {
         }
     }
     prev[socket] = btn;
+}
+
+typedef struct {
+    uint64_t since;
+    int held, preparing, open, selected, consumeStick;
+    int slots[BTL_EMOTE_SLOTS];
+} EmoteWheel;
+
+static EmoteWheel sEmoteWheel[2];
+static SDL_SpinLock sEmoteWheelLock;
+static SDL_AtomicInt sEmoteWheelSeats;
+
+void PortInput_EmoteWheelSeats(int mask) {
+    SDL_SetAtomicInt(&sEmoteWheelSeats, mask);
+}
+
+int PortInput_EmoteWheelView(int pad, int *slots, int *selected, int *split) {
+    const int mask = SDL_GetAtomicInt(&sEmoteWheelSeats);
+    const EmoteWheel *wheel = &sEmoteWheel[pad];
+    SDL_LockSpinlock(&sEmoteWheelLock);
+    const int visible = wheel->open && (mask & (1 << pad));
+    if (visible) {
+        memcpy(slots, wheel->slots, sizeof(wheel->slots));
+        *selected = wheel->selected;
+        *split = (mask & 4) != 0;
+    }
+    SDL_UnlockSpinlock(&sEmoteWheelLock);
+    return visible;
+}
+
+static int emote_slot(int x, int y, int threshold) {
+    x -= 128;
+    y -= 128;
+    if (abs(x) < threshold && abs(y) < threshold) return -1;
+    return abs(x) > abs(y) ? (x > 0 ? 1 : 3) : (y > 0 ? 2 : 0);
+}
+
+static int emote_wheel(int pad, unsigned *buttons, unsigned char *x, unsigned char *y, int focused) {
+    EmoteWheel *wheel = &sEmoteWheel[pad];
+    const int allowed = focused && (SDL_GetAtomicInt(&sEmoteWheelSeats) & (1 << pad));
+    const int holding = (*buttons & B_L1) != 0;
+    const int other = (*buttons & ~B_L1) != 0;
+    const int direction = emote_slot(*x, *y, 54);
+    int chosen = 0;
+    SDL_LockSpinlock(&sEmoteWheelLock);
+    if (wheel->consumeStick && (*buttons & (B_START | B_SELECT) || !focused ||
+                               emote_slot(*x, *y, 33) < 0))
+        wheel->consumeStick = 0;
+
+    if (allowed && holding && !wheel->held && !other) {
+        wheel->preparing = 0;
+        wheel->selected = -1;
+        for (int slot = 0; slot < BTL_EMOTE_SLOTS; ++slot) {
+            const int id = Port_Setting(kBattleEmoteSettings[slot], 0);
+            wheel->slots[slot] = id >= 1 && id <= BTL_EMOTE_COUNT ? id : 0;
+            wheel->preparing |= wheel->slots[slot] != 0;
+        }
+        wheel->since = SDL_GetTicks();
+    }
+    if (!allowed || other) {
+        wheel->open = wheel->preparing = 0;
+    } else if (holding && wheel->preparing) {
+        if (SDL_GetTicks() - wheel->since >= 150) {
+            wheel->open = 1;
+            if (direction >= 0) wheel->selected = direction;
+            *buttons &= ~B_L1;
+        }
+        *x = *y = 128;
+    } else if (!holding) {
+        if (wheel->open && wheel->selected >= 0) {
+            chosen = wheel->slots[wheel->selected];
+            if (chosen) {
+                *buttons |= B_L1 | B_CIRCLE;
+                wheel->consumeStick = emote_slot(*x, *y, 33) >= 0;
+                *x = *y = 128;
+            }
+        }
+        wheel->open = wheel->preparing = 0;
+    }
+    if (wheel->consumeStick) *x = *y = 128;
+    wheel->held = holding;
+    SDL_UnlockSpinlock(&sEmoteWheelLock);
+    return chosen;
+}
+
+static void set_emote_report(unsigned char *data, int emote) {
+    int fallback = emote;
+    if (emote == BTL_EMOTE_CELEBRATE_ME) fallback = BTL_EMOTE_LEGACY_FALLBACK;
+    else if (emote >= BTL_EMOTE_HEAD_SPINNING && emote <= BTL_EMOTE_FLAIR)
+        fallback = 24 + emote - BTL_EMOTE_HEAD_SPINNING;
+    data[BTL_EMOTE_PAD_BYTE] = fallback;
+    if (fallback != emote) data[BTL_EMOTE_PAD_FLAGS] |= BTL_EMOTE_PAD_VARIANT;
+}
+
+/* Hidden render fixtures play raw controller reports through the same wheel. */
+void PortInput_EmoteWheelTestPad(int socket, unsigned char *data) {
+    if (socket < 0 || socket > 1) return;
+    unsigned btn = ~(data[0] | ((unsigned)data[1] << 8)) & 0xffff;
+    int emote = emote_wheel(socket, &btn, &data[4], &data[5], 1);
+    data[0] = (unsigned char)~btn;
+    data[1] = (unsigned char)(~btn >> 8);
+    if (emote) set_emote_report(data, emote);
 }
 
 int Port_PadRead(int socket, unsigned char *data) {
@@ -1301,6 +1411,8 @@ int Port_PadRead(int socket, unsigned char *data) {
             fprintf(stderr, "sticks: the game's pad 1 has left %+.4f %+.4f, right %+.4f %+.4f, held %08X\n", f[0], f[1], f[2], f[3], held);
         }
     }
+    const int focused = !gPortOverlayOpen && !gPortInputCapture && !gPortChatTyping && !PortSpectator_ConsumesInput();
+    int emote = emote_wheel(socket, &btn, &lx, &ly, focused);
     clash_stick(socket, &btn, lx, ly);
     clash_square(socket, &btn, &lx, &ly);
     press_age(socket, btn);
@@ -1309,17 +1421,23 @@ int Port_PadRead(int socket, unsigned char *data) {
     if(socket==0 && PortSpectator_ConsumesInput()) {
         btn=PortSpectator_FilterButtons(btn);rx=ry=lx=ly=0x80;
     }
+    {
+        extern int PortMods_InBattle(void);
+        if (PortMods_InBattle() && !PortSpectator_ConsumesInput()) {
+            if ((btn & (B_L1 | B_CIRCLE)) == (B_L1 | B_CIRCLE)) {
+                if (!emote) {
+                    const int slot = emote_slot(rx, ry, 53);
+                    emote = Port_Setting(kBattleEmoteSettings[slot >= 0 ? slot : 0], 0);
+                    if (emote < 1 || emote > BTL_EMOTE_COUNT) emote = 0;
+                }
+                if (emote) rx = ry = 0x80;
+            }
+        }
+    }
     memset(data, 0, 18);
     data[0] = (unsigned char)(~btn & 0xFF);       /* active low */
     data[1] = (unsigned char)(~(btn >> 8) & 0xFF);
     data[2] = rx; data[3] = ry; data[4] = lx; data[5] = ly;
-    {
-        /* This byte travels in rollback histories and in spectator recordings. */
-        extern int Port_Setting(const char *, int);
-        extern int PortMods_InBattle(void);
-        const int emote = PortMods_InBattle() ? Port_Setting(BTL_EMOTE_SETTING, 0) : 0;
-        if (emote > 0 && emote <= BTL_EMOTE_COUNT) data[BTL_EMOTE_PAD_BYTE] = (unsigned char)emote;
-    }
     {
         extern int PortMods_InBattle(void), Port_TagBattleRenderActive(void);
         const int tag = Port_TagBattleRenderActive() && PortMods_InBattle() && !PortSpectator_ConsumesInput();
@@ -1328,8 +1446,7 @@ int Port_PadRead(int socket, unsigned char *data) {
             float axes[2]; int dir;
             unsigned char b[2]={rx,ry};
             game_stick(b,axes,&dir);
-            /* Byte 17 is otherwise unused by this port. It travels with the
-               original pad report, including rollback input history. */
+            /* Bits 0 to 2 carry the target direction, with bit 7 for validity. */
             data[17]=(unsigned char)(0x80 | (dir && !sTargetLatch[socket] ? dir : 0));
             sTargetLatch[socket]=dir!=0;
             data[2]=data[3]=0x80;
@@ -1346,5 +1463,67 @@ int Port_PadRead(int socket, unsigned char *data) {
         } else sTagTargetDpadHeld[socket] = 0;
         if (tag) data[17] |= (unsigned char)(method << 4);
     }
+    /* Both the fallback emote and its variant travel in rollback histories. */
+    set_emote_report(data, emote);
     return 18;
 }
+
+static char sZwClip[16384];
+static int sZwCopyDue, sZwPasteDue, sZwPasteReady;
+
+void PortZw_ClipCopy(const char *text) {
+    SDL_LockSpinlock(&sTboLock);
+    SDL_strlcpy(sZwClip, text != NULL ? text : "", sizeof(sZwClip));
+    sZwCopyDue = sZwClip[0] != '\0';
+    SDL_UnlockSpinlock(&sTboLock);
+}
+
+void PortZw_ClipAsk(void) {
+    SDL_LockSpinlock(&sTboLock);
+    sZwPasteDue = 1;
+    sZwPasteReady = 0;
+    SDL_UnlockSpinlock(&sTboLock);
+}
+
+/* The clipboard's text once it has been read (1), not yet (0). */
+int PortZw_ClipTake(char *out, int size) {
+    int ready;
+
+    SDL_LockSpinlock(&sTboLock);
+    ready = sZwPasteReady;
+    if (ready) {
+        SDL_strlcpy(out, sZwClip, (size_t)size);
+        sZwPasteReady = 0;
+    }
+    SDL_UnlockSpinlock(&sTboLock);
+    return ready;
+}
+
+static void zw_clipboard(void) {
+    static char text[sizeof(sZwClip)];
+    int copy, paste;
+
+    SDL_LockSpinlock(&sTboLock);
+    copy = sZwCopyDue;
+    paste = sZwPasteDue;
+    sZwCopyDue = sZwPasteDue = 0;
+    if (copy) {
+        memcpy(text, sZwClip, sizeof(text));
+    }
+    SDL_UnlockSpinlock(&sTboLock);
+    if (copy) {
+        SDL_SetClipboardText(text);
+    }
+    if (paste) {
+        char *clip = SDL_GetClipboardText();
+
+        SDL_LockSpinlock(&sTboLock);
+        SDL_strlcpy(sZwClip, clip != NULL ? clip : "", sizeof(sZwClip));
+        sZwPasteReady = 1;
+        SDL_UnlockSpinlock(&sTboLock);
+        SDL_free(clip);
+    }
+}
+
+void Port_TextMode(int on) { gPortTboTyping = on; }
+int Port_TextRead(void) { return PortTbo_TextRead(); }

@@ -584,12 +584,18 @@ s32 Ps_ButtonPic(s32 kind) {
 }
 
 f32 Ps_ButtonW(s32 kind, f32 size) {
+    if (kind == 8) return size * 1.75f;
     s32 id = Ps_ButtonPic(kind);
 
     return size * Ps_PicW(id) / Ps_PicH(id) * 0.857f;
 }
 
 void Ps_Button(s32 kind, f32 cx, f32 cy, f32 size) {
+    if (kind == 8) {
+        const f32 scale = size / 19.0f;
+        Ps_Msg(cx - size * 0.82f, cy - 6.0f * scale, "Select", 0.66f * scale, 0x80);
+        return;
+    }
     Ps_Icon(Ps_ButtonPic(kind), cx, cy, size, 0x80);
 }
 
@@ -610,24 +616,24 @@ void Ps_Prompt(s32 kind, char *label) {
     }
 }
 
-static f32 Ps_PromptX(s32 k, f32 x) { /* where prompt k starts: laid from the right edge leftwards */
-    s32 i;
-
-    for (i = sPsPromptCount - 1; i >= k; i--) {
-        x -= Ps_MsgWidth(sPsPromptLabel[i], 1.0f) + Ps_ButtonW(sPsPromptKind[i], 19.0f) + 16.0f;
+static f32 Ps_PromptX(s32 first, f32 right, f32 scale) {
+    for (s32 i = sPsPromptCount - 1; i >= first; i--) {
+        right -= (Ps_MsgWidth(sPsPromptLabel[i], 1.0f) +
+                  Ps_ButtonW(sPsPromptKind[i], 19.0f) + 16.0f) * scale;
     }
-    return x;
+    return right;
 }
 
 void Ps_PromptsDrawAt(f32 right) {
-    s32 k;
-
-    for (k = 0; k < sPsPromptCount; k++) {
-        f32 bw = Ps_ButtonW(sPsPromptKind[k], 19.0f);
-        f32 x = Ps_PromptX(k, right);
-
-        Ps_Button(sPsPromptKind[k], x + bw * 0.5f, 425.0f, 19.0f);
-        Ps_Msg(x + bw + 5.0f, 425.0f - (PS_MSG_BASE - PS_MSG_CAP * 0.5f), sPsPromptLabel[k], 1.0f, 0x80); /* its capitals beside the button's middle */
+    const f32 width = right - Ps_PromptX(0, right, 1.0f);
+    const f32 available = right - 12.0f;
+    const f32 scale = width > available && available > 0.0f ? available / width : 1.0f;
+    for (s32 k = 0; k < sPsPromptCount; k++) {
+        const f32 bw = Ps_ButtonW(sPsPromptKind[k], 19.0f * scale);
+        const f32 x = Ps_PromptX(k, right, scale);
+        Ps_Button(sPsPromptKind[k], x + bw * 0.5f, 425.0f, 19.0f * scale);
+        Ps_Msg(x + bw + 5.0f * scale, 425.0f - (PS_MSG_BASE - PS_MSG_CAP * 0.5f) * scale,
+               sPsPromptLabel[k], scale, 0x80);
     }
 }
 
@@ -759,7 +765,7 @@ s32 PortScreen_Main(void) {
             if (result == 2 && TeamSel_TagRun(2)) { result=3; break; }
         } while (result == 2 || result == PORT_TBO_OPEN_TAG);
         Adx_StopAll();
-        if(result==3){gProgress->mode=80;gPortScreen=PORT_SCREEN_TBO;}
+        if(result==3||result==PORT_TBO_DIOS_REPLAY){gProgress->mode=80;gPortScreen=PORT_SCREEN_TBO;result=3;}
         else if(result==PORT_TBO_NATIVE_TRAINING){gProgress->mode=44;result=0;}
         else gProgress->mode = result ? 45 : 4; /* training, or back to the main menu */
         break;

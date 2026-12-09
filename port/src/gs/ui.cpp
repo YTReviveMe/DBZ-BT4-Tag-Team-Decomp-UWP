@@ -8,6 +8,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <time.h>
+#include <mutex>
+#include <atomic>
 #include "imgui.h"
 #include "imgui_internal.h" // ImGuiTabBar: the settings window as wide as its tabs
 #include "imgui_impl_sdl3.h"
@@ -29,6 +32,13 @@ extern "C" int GsGl_DirectXVersion(void);
 #endif
 #include "ui.h"
 #include "../../../include/battle/emotes.h"
+#include "profile_cards.h"
+#include "match_supabase.h"
+#include "bt4_dios_tube.h"
+#include "../../../include/hud_placement.h"
+#include <algorithm>
+#include "tag_hud.h"
+#include "../../include/tag_team.h"
 #include "presentation.h"
 #include "namefont.h"
 #include "../port_release.h"
@@ -47,6 +57,7 @@ extern "C" int Port_SpecialMoveCameras(int change);
 #include "update_notes.h"
 
 static int sMeter = -1; // the meter (frame rate, connection): -1 not read yet
+static bool sProfileEditor;
 static bool meter_on(void);
 static int sGL; // 1: the OpenGL back end draws the window (ImGui's OpenGL3 backend, no SDL GPU device)
 static char sGpuName[256];
@@ -55,6 +66,7 @@ extern "C" {
 extern volatile int gPortNetMenuRequest;
 void Port_NetOptions(int rollback, int delay); // gs/net.c
 void Port_NetRulesSet(int type, int dp, int time); // gs/net.c: the host's battle type, DP limit row, time limit
+void Port_NetRules(int *type, int *dp, int *time);
 void Port_NetSpeedSet(int percent);                // ... and the match's speed, 100..200 (set before the rules)
 int Port_NetSpeedStandard(void);                   // what a quick match runs at
 void Port_NetNameSet(const char *name);         // gs/net.c: this player's name for the match
@@ -77,14 +89,19 @@ void Port_MenusWideSet(int on);
 int Port_HudLayout(void);                      // gs_draw.c: 2 = the HUD is about the middle of the screen
 int GsDraw_HudShown(void);                     // ... and 1 while the game is drawing the HUD's side panels
 const char *Port_NetName(int player);          // the name of the player of side 0 or 1 ("" outside a match)
+const char *Port_NetNameGet(void);
 int Port_HudSwap(void);                        // the two sides of the HUD are in each other's places on this copy
 int Port_NetActive(void);
 int Port_NetMe(void);                          // gs/net.c: this copy's side, 0 or 1
 void *BtlChar_FindByObjId(int objId);          // the game: the fighter of a side, NULL outside a fight
+void Port_NetHudLatency(int *out);
 int Port_NetStats(int *out);                   // gs/net.c: the meter's numbers of an online match
 void Port_NetAutomaticOptions(void);
 int Port_NetTimingStats(int *out);
 int Port_TagNetwork(void),Port_TagPing(void),Port_TagLocalBattle(void);
+int TagBattle_LocalActor(void);
+int Port_TagPhase(void),Port_TagCount(void),Port_TagCPU(int seat),Port_TagTeam(int seat);
+const char *Port_TagPlayerName(int seat);
 int Port_LobbyOther(void);
 extern unsigned gPortLiveBlanks;               // plat_stub.c: vertical blanks the game has gone through
 int Port_RollCan(void);                        // gs/state.c
@@ -150,6 +167,7 @@ extern "C" void Port_UiNotice(const char *text);
 static void spec_view_next(void);               // watching a match: the next view (player 1, player 2, both)
 void ModsUi_Tab(void);                          // gs/mods_ui.cpp: the settings window's Mods tab
 void ModsUi_Draw(void);                         // ... the script mods' shapes over the picture
+extern "C" int Port_ModernHudActive(void);
 extern "C" int Mods_HudActive(void);            // gs/mods.c: they drew something at the last blank
 static const char *spec_view_name(int view);
 static int sForceTab = -1;                     // BT3_UI_OPEN=<tab>: open at start on that tab (testing)
@@ -185,6 +203,13 @@ static const char *f1_text(const char *english) {
     struct Row { const char *en, *es, *pt; };
     static const Row rows[] = {
 #include "mods_locale.inc"
+        {"Adaptive Duel CPU", "CPU adaptativa de Duelo", "CPU adaptativa de Duelo"},
+        {"Practice without saving", "Practicar sin guardar", "Praticar sem salvar"},
+        {"Forget this matchup", "Olvidar este enfrentamiento", "Esquecer este confronto"},
+        {"Save practice", "Guardar práctica", "Salvar treino"},
+        {"Fighters %d / %d | Frames %d | Memory slot %d", "Luchadores %d / %d | Fotogramas %d | Memoria %d", "Lutadores %d / %d | Quadros %d | Memória %d"},
+        {"Rate adjustments %d / %d / %d | Level change %+d", "Ajustes de respuesta %d / %d / %d | Cambio de nivel %+d", "Ajustes de resposta %d / %d / %d | Mudança de nível %+d"},
+        {"Last saved (UTC): %s", "Último guardado (UTC): %s", "Último salvamento (UTC): %s"},
         {"Settings", "Ajustes", "Configurações"},
         {"Video", "Vídeo", "Vídeo"},
         {"Effects", "Efectos", "Efeitos"},
@@ -196,6 +221,12 @@ static const char *f1_text(const char *english) {
         {"Controls", "Controles", "Controles"},
         {"Cheats", "Trucos", "Trapaças"},
         {"Emote", "Emote", "Emote"},
+        {"Emotes", "Emotes", "Emotes"},
+        {"Empty", "Vacío", "Vazio"},
+        {"Left stick · Release L1", "Stick izquierdo · Suelta L1", "Analógico esquerdo · Solte L1"},
+        {"Left stick · Release LB", "Stick izquierdo · Suelta LB", "Analógico esquerdo · Solte LB"},
+        {"While idle, hold L1, choose with the left stick and release L1. Move to cancel.", "En reposo, mantén L1, elige con el stick izquierdo y suelta L1. Muévete para cancelar.", "Parado, segure L1, selecione com o analógico esquerdo e solte L1. Mova-se para cancelar."},
+        {"While idle, hold LB, choose with the left stick and release LB. Move to cancel.", "En reposo, mantén LB, elige con el stick izquierdo y suelta LB. Muévete para cancelar.", "Parado, segure LB, selecione com o analógico esquerdo e solte LB. Mova-se para cancelar."},
         {"Original taunt", "Burla original", "Provocação original"},
         {"Hold L1 and press Circle while idle. Move to cancel.", "Mantén L1 y pulsa Círculo en reposo. Muévete para cancelar.", "Segure L1 e aperte Círculo parado. Mova-se para cancelar."},
         {"Hold LB and press B while idle. Move to cancel.", "Mantén LB y pulsa B en reposo. Muévete para cancelar.", "Segure LB e aperte B parado. Mova-se para cancelar."},
@@ -296,6 +327,7 @@ static const char *f1_text(const char *english) {
         {"Reset", "Restablecer", "Redefinir"},
         {"Internal resolution", "Resolución interna", "Resolução interna"},
         {"Performance mode", "Modo rendimiento", "Modo de desempenho"},
+        {"Disables DirectInput to reduce controller-related stutter. Takes effect after restarting the game.", "Desactiva DirectInput para reducir los tirones causados por el mando. Se aplica al reiniciar.", "Desativa o DirectInput para reduzir travamentos causados pelo controle. Entra em vigor ao reiniciar."},
         {"Reduces resolution, post-processing and weather. Attack effects stay visible. Disable it to restore your previous quality settings.", "Reduce la resolución, el posprocesado y los efectos ambientales. Los ataques siguen siendo visibles. Al desactivarlo, recuperas tus ajustes de calidad anteriores.", "Reduz a resolução, o pós-processamento e os efeitos ambientais. Os ataques continuam visíveis. Desative para restaurar suas configurações de qualidade anteriores."},
         {"Window resolution", "Resolución de la ventana", "Resolução da janela"},
         {"Keep current size", "Conservar tamaño actual", "Manter tamanho atual"},
@@ -1331,6 +1363,45 @@ static void quick_status(int state, int &lastState, const char *name) {
     }
 }
 
+static ImVec2 hud_placement_position(int group,ImVec2 p,float sx,float sy);
+#include "profile_cards_ui.inc"
+#include "hud_placement_ui.inc"
+
+extern "C" void Port_UiOpenProfileCard(void) { gPortNetMenuRequest = 2; }
+
+static void build_profile_editor() {
+    bool open=true;
+    profile_card_editor_window(Port_NetNameGet(),open);
+    if (!open||pad_pressed(ImGuiKey_GamepadFaceRight)) {
+        Port_ProfileCheckout(-1,nullptr,0);
+        set_open(false);
+    }
+}
+
+extern "C" int Bt4Signal_Ban(char *,size_t);
+extern "C" void PortTbo_OpenCommunity(void);
+
+static void ban_draw(const char *reason) {
+    constexpr const char *id="###online-ban";
+    if (!ImGui::IsPopupOpen(id)) ImGui::OpenPopup(id);
+    const auto display=ImGui::GetIO().DisplaySize;
+    ImGui::SetNextWindowPos(ImVec2(display.x*.5f,display.y*.5f),ImGuiCond_Always,ImVec2(.5f,.5f));
+    if (ImGui::BeginPopupModal(id,nullptr,ImGuiWindowFlags_NoTitleBar|ImGuiWindowFlags_AlwaysAutoResize|ImGuiWindowFlags_NoMove)) {
+        const float width=std::min(U(420.0f),display.x*.8f);
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX()+width);
+        ImGui::TextUnformatted(PortOnline_Text(*reason?"You have been banned for:":"You have been banned from the server."));
+        if (*reason) ImGui::TextUnformatted(reason);
+        ImGui::Spacing();
+        ImGui::TextUnformatted(PortOnline_Text("If you believe this was unfair, please contact the official DBZ BT4 Decomp Discord."));
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
+        if (ImGui::Button(PortOnline_Text("Go to Discord"))) PortTbo_OpenCommunity();
+        ImGui::SameLine();
+        if (ImGui::Button(PortOnline_Text("Exit Online"))) exit(0);
+        ImGui::EndPopup();
+    }
+}
+
 static void build_net(void) {
     static char name[17] = "Player", address[64] = "", port[8] = "7000";
     static int tab, roll = -1, delay = 1, battle = -1, timeLimit = 3, speed = -1;
@@ -1677,10 +1748,6 @@ static int chat_event(const SDL_Event *ev) {
         chat_close();
         return 1;
     }
-    if (ev->type == SDL_EVENT_KEY_DOWN && !sChatKeyHeld && !ev->key.repeat && key > 0 && (int)ev->key.scancode == key) {
-        chat_close();
-        return 1;
-    }
     if (ev->type == SDL_EVENT_KEY_UP && (int)ev->key.scancode == key) {
         sChatKeyHeld = false;
     }
@@ -1837,6 +1904,14 @@ static void video_tab(PortVideo &v) {
     bool performance = v.performance != 0;
     if (ImGui::Checkbox(f1_text("Performance mode"), &performance)) v.performance = performance;
     ImGui::SetItemTooltip(f1_text("Reduces resolution, post-processing and weather. Attack effects stay visible. Disable it to restore your previous quality settings."));
+#ifdef _WIN32
+    bool stutteringFix = Port_Setting("stuttering_fix", 0) != 0;
+    if (ImGui::Checkbox("Stuttering Fix", &stutteringFix)) {
+        Port_SettingSave("stuttering_fix", stutteringFix);
+        Port_SettingsWrite();
+    }
+    ImGui::SetItemTooltip(f1_text("Disables DirectInput to reduce controller-related stutter. Takes effect after restarting the game."));
+#endif
     static const struct { const char *name; int milli; } aspects[] = {{"4:3 (original)", 1333}, {"16:10", 1600}, {"16:9", 1778}, {"21:9", 2389}, {"32:9", 3556}};
     char label[64];
     int best = 0, count = 0;
@@ -2519,6 +2594,18 @@ static void update_prompt_draw(void) {
 }
 
 static void ui_tab(PortVideo &v) {
+    if (ImGui::Button(profile_label("Customize HUD","Personalizar HUD","Personalizar HUD")))
+        hudPlacementOpen=true;
+    bool showCards=Port_Setting("hud_online_cards",1)!=0;
+    if(ImGui::Checkbox(profile_label("Online player cards","Tarjetas de jugadores online","Cartões de jogadores online"),&showCards)){
+        Port_SettingSave("hud_online_cards",showCards);
+        Port_SettingsWrite();
+    }
+    bool showPing=Port_Setting("hud_online_ping",1)!=0;
+    if(ImGui::Checkbox(profile_label("Ping on player cards","Ping en las tarjetas","Ping nos cartões"),&showPing)){
+        Port_SettingSave("hud_online_ping",showPing);
+        Port_SettingsWrite();
+    }
     {
         static const char *const names[] = {"Espa\xC3\xB1ol", "English", "Portugu\xC3\xAAs"};
         int language = f1_language();
@@ -2664,6 +2751,8 @@ extern "C" void Port_AudioRefresh(void);
 // The community's fixes of the game's fighting mechanics (port/src/bt3_zcounter2.c, bt3_bombardment.c): each one on or
 // off, read when a fight starts (src/battle/btl_char_mgr.c). Off, the game's own code runs, unchanged. Never online
 // (both players would have to agree on them) and never in a replay (it was recorded with the game's own rules).
+extern "C" int Port_AdaptiveInfo(int field);
+extern "C" void Port_AdaptiveCommand(int command);
 static void tech_tab(void) {
     ImGui::TextWrapped("%s",f1_text("Optional mechanics adjustments for offline duels. Disabled by default; not applied to online play, Tag Team or replays."));
     bool z=Port_Setting("tech_zcounter2",0)!=0,b=Port_Setting("tech_bombardment",0)!=0;
@@ -2672,29 +2761,121 @@ static void tech_tab(void) {
     if(ImGui::Checkbox(f1_text("Bombardment fix"),&b)){Port_SettingSave("tech_bombardment",b);Port_SettingsWrite();}
     ImGui::SetItemTooltip("%s",f1_text("Keeps a valid chain of smash Ki blasts from stopping one frame too early."));
     ImGui::TextDisabled("BT3 PS2 Port Gameplay Source v0.3.1 | Z Counter 2 v0.9.0 | Bombardment v2.2");
+    if (Port_AdaptiveInfo(0)) {
+        ImGui::SeparatorText(f1_text("Adaptive Duel CPU"));
+        ImGui::Text(f1_text("Fighters %d / %d | Frames %d | Memory slot %d"),
+                    Port_AdaptiveInfo(3), Port_AdaptiveInfo(4), Port_AdaptiveInfo(2), Port_AdaptiveInfo(5));
+        ImGui::Text(f1_text("Rate adjustments %d / %d / %d | Level change %+d"),
+                    Port_AdaptiveInfo(7), Port_AdaptiveInfo(8), Port_AdaptiveInfo(9), Port_AdaptiveInfo(6));
+        const time_t timestamp = Port_AdaptiveInfo(10);
+        char saved[24] = "-";
+        if (timestamp > 0) {
+            if (const struct tm *when = gmtime(&timestamp)) strftime(saved, sizeof(saved), "%Y-%m-%d %H:%M:%S", when);
+        }
+        ImGui::Text(f1_text("Last saved (UTC): %s"), saved);
+        bool practice = Port_AdaptiveInfo(1) != 0;
+        if (ImGui::Checkbox(f1_text("Practice without saving"), &practice)) Port_AdaptiveCommand(1);
+        if (ImGui::Button(f1_text("Forget this matchup"))) Port_AdaptiveCommand(2);
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!practice || Port_AdaptiveInfo(2) < 30);
+        if (ImGui::Button(f1_text("Save practice"))) Port_AdaptiveCommand(3);
+        ImGui::EndDisabled();
+    }
 }
 
-static void cheats_tab(void) {
-    {
-        const char *const emotes[] = {
-            f1_text("Original taunt"),
+static const char *const kEmoteNames[] = {
+            "Original taunt",
             "01  Fortnite Dance", "02  Gamna Style", "03  Pose 1", "04  Dance 01", "05  Celebración",
             "06  Dance 02", "07  Twerk", "08  Twerk 2", "09  Habilidad 1", "10  Habilidad 2",
             "11  Pose 2", "12  Pose 3", "13  Pose 4", "14  Burla", "15  Dance 03",
             "16  Dance 04", "17  Dance 05", "18  Pose 5", "19  Habilidad 3", "20  Muerte",
             "21  Bingo 01", "22  Bingo 02", "23  Female Standing Pose",
-            "24  Dancing", "25  Step Hip Hop Dance", "26  Silly Dancing", "27  Rumba Dancing"
-        };
-        static_assert(IM_ARRAYSIZE(emotes) == BTL_EMOTE_COUNT + 1, "One label per emote");
-        int selected = Port_Setting(BTL_EMOTE_SETTING, 0);
-        if (selected < 0 || selected > BTL_EMOTE_COUNT) selected = 0;
-        ImGui::SetNextItemWidth(U(250.0f));
-        if (ImGui::Combo(f1_text("Emote"), &selected, emotes, IM_ARRAYSIZE(emotes), 10)) {
-            Port_SettingSave(BTL_EMOTE_SETTING, selected);
-            Port_SettingsWrite();
+            "24  Dancing", "25  Step Hip Hop Dance", "26  Silly Dancing", "27  Rumba Dancing",
+            "28  Celebrate Me", "29  Head Spinning", "30  Jazz Dancing", "31  Flair"
+};
+static_assert(IM_ARRAYSIZE(kEmoteNames) == BTL_EMOTE_COUNT + 1, "One label per emote");
+
+extern "C" int PortInput_EmoteWheelView(int pad, int *slots, int *selected, int *split);
+
+struct EmoteWheelView {
+    int slots[BTL_EMOTE_SLOTS], selected, split;
+    bool visible;
+};
+
+static void draw_emote_wheel(const EmoteWheelView &wheel, int pad) {
+    if (!wheel.visible) return;
+    auto *draw = ImGui::GetForegroundDrawList();
+    ImFont *font = ImGui::GetFont();
+    const float scale = std::clamp(gUiPresentH / 760.f, .52f, 1.65f);
+    const ImVec2 center(gUiPresentX + gUiPresentW * (wheel.split ? (pad ? .75f : .25f) : .5f),
+                        gUiPresentY + gUiPresentH * .54f);
+    const float halfWidth = wheel.split ? gUiPresentW * .24f : gUiPresentW * .46f;
+    const ImU32 white = IM_COL32(236, 249, 252, 255);
+    const ImU32 muted = IM_COL32(151, 184, 198, 255);
+    const ImU32 gold = IM_COL32(255, 216, 129, 255);
+    auto point = [&](float a, float r) {
+        return ImVec2(center.x + cosf(a)*r*scale, center.y + sinf(a)*r*scale);
+    };
+    auto label = [&](const char *name, ImVec2 at, float size, ImU32 color, bool box) {
+        const float px = size * scale;
+        ImVec2 measure = font->CalcTextSizeA(px, FLT_MAX, 0.f, name);
+        const float travel = std::max(0.f, halfWidth-measure.x*.5f-8.f);
+        at.x = std::clamp(at.x, center.x-travel, center.x+travel);
+        const ImVec2 origin(at.x-measure.x*.5f, at.y-measure.y*.5f);
+        if (box) {
+            const ImVec2 a(origin.x-10.f*scale, origin.y-4.f*scale);
+            const ImVec2 b(origin.x+measure.x+10.f*scale, origin.y+measure.y+4.f*scale);
+            draw->AddRectFilled(a,b,IM_COL32(10,29,40,239),5.f*scale);
+            draw->AddRect(a,b,color == gold ? gold : IM_COL32(67,113,130,200),5.f*scale);
+        }
+        draw->AddText(font,px,origin,color,name);
+    };
+    draw->AddCircleFilled(center, 98.f*scale, IM_COL32(3,14,23,218), 60);
+    draw->AddCircle(center, 98.f*scale, IM_COL32(117,171,188,230), 60, 1.5f*scale);
+    for (int slot=0; slot<BTL_EMOTE_SLOTS; ++slot) {
+        const bool picked = wheel.selected == slot;
+        const float angle = (slot-1)*1.5707963268f;
+        ImVec2 sector[26];
+        for (int i=0; i<=12; ++i) {
+            const float turn = angle-.744f+1.488f*i/12.f;
+            sector[i] = point(turn, 92.f);
+            sector[25-i] = point(turn, 40.f);
+        }
+        draw->AddConcavePolyFilled(sector, IM_ARRAYSIZE(sector),
+            picked ? IM_COL32(139,95,37,253) : IM_COL32(26,66,83,235));
+        draw->AddPolyline(sector,IM_ARRAYSIZE(sector),picked ? gold : IM_COL32(62,112,130,235),
+                          ImDrawFlags_Closed,picked ? 2.f*scale : scale);
+        draw->AddTriangleFilled(point(angle,79.f),point(angle-.13f,60.f),point(angle+.13f,60.f),
+                                picked ? gold : wheel.slots[slot] ? white : muted);
+        const char *name = wheel.slots[slot] ? kEmoteNames[wheel.slots[slot]]+4 : f1_text("Empty");
+        label(name, point(angle, slot & 1 ? 156.f : 112.f), 17.f,
+              picked ? gold : wheel.slots[slot] ? white : muted, true);
+    }
+    draw->AddCircle(center, 35.f*scale, IM_COL32(83,134,150,255), 32, scale);
+    label(f1_text("Emotes"),center,17.f,white,false);
+    label(f1_text(PortInput_XboxGlyphs(pad) ? "Left stick · Release LB" : "Left stick · Release L1"),
+          ImVec2(center.x,center.y+143.f*scale),15.f,white,true);
+}
+
+static void cheats_tab(void) {
+    {
+        const char *emotes[BTL_EMOTE_COUNT + 1];
+        memcpy(emotes, kEmoteNames, sizeof(emotes));
+        emotes[0] = f1_text(emotes[0]);
+        const char *const slots[] = {"Up / default", "Right", "Down", "Left"};
+        ImGui::TextUnformatted(f1_text("Emote"));
+        for (int slot = 0; slot < BTL_EMOTE_SLOTS; ++slot) {
+            int selected = Port_Setting(kBattleEmoteSettings[slot], 0);
+            if (selected < 0 || selected > BTL_EMOTE_COUNT) selected = 0;
+            ImGui::SetNextItemWidth(U(250.0f));
+            if (ImGui::Combo(f1_text(slots[slot]), &selected, emotes, IM_ARRAYSIZE(emotes), 10)) {
+                Port_SettingSave(kBattleEmoteSettings[slot], selected);
+                Port_SettingsWrite();
+            }
         }
         ImGui::TextWrapped("%s", f1_text(PortInput_XboxGlyphs(0) ?
-            "Hold LB and press B while idle. Move to cancel." : "Hold L1 and press Circle while idle. Move to cancel."));
+            "While idle, hold LB, choose with the left stick and release LB. Move to cancel." :
+            "While idle, hold L1, choose with the left stick and release L1. Move to cancel."));
         ImGui::Separator();
     }
     {
@@ -2908,11 +3089,11 @@ static void controls_tab(void) {
     }
     {
         int method=PortInput_TagTargetMethod(player,-1);
-        const char *choices[]={"L3",PortOnline_Text("Right stick"),PortOnline_Text("D-pad")};
+        const char *choices[]={"L3",PortOnline_Text("L3 / Right stick"),PortOnline_Text("L3 / D-pad")};
         if(ImGui::Combo(PortOnline_Text("Target selection"),&method,choices,3)){
             PortInput_TagTargetMethod(player,method);
         }
-        ImGui::SetItemTooltip(f1_text("Flick toward an enemy to switch targets in Tag Team. In a duel, lock onto your opponent. Release the stick before switching again. Original right-stick actions remain available when this is off."));
+        ImGui::SetItemTooltip(PortOnline_Text("L3 cycles through enemies and allies in Tag Team. Use the configured directional input to select a target."));
     }
     ImGui::TextDisabled("%s", f1_text("Choose a binding, then press the new key or button. Esc keeps it, Delete clears it;"));
     ImGui::TextDisabled("%s", f1_text("with a controller, press nothing for five seconds to keep it."));
@@ -3152,55 +3333,193 @@ extern "C" void Port_UiNotice(const char *text) {
 // wait is over; the line stays that long more, over the game's own pictures and without the dimming. NULL: gone.
 #include "dragon_ball_notice.inc"
 
-struct RankedSettlement {
-    Uint64 started;
-    int points,delta;
+struct OnlineBanner {
+    char text[256]={}, local[32]={}, rival[32]={}, region[64]={};
+    int latency=-1;
+    Uint64 until=0, entrance=0;
 };
-static std::mutex sSettlementLock;
-static RankedSettlement sSettlement{};
-extern "C" void Port_UiRankedSettlement(int points,int delta){
-    std::lock_guard<std::mutex> guard(sSettlementLock);
-    sSettlement={SDL_GetTicks()+1,points,delta};
+static std::mutex sBannerLock;
+static OnlineBanner sBanner;
+struct ProfileHeader {
+    char name[32]={};
+    int left=0,top=0,right=0,bottom=0;
+    bool dragonBall=false;
+    Uint64 seen=0;
+};
+static ProfileHeader sProfileHeader;
+extern "C" void Port_UiProfileHeader(const char *name,int left,int top,int right,int bottom,int dragonBalls) {
+    std::lock_guard<std::mutex> guard(sBannerLock);
+    if(!name){sProfileHeader={};return;}
+    SDL_strlcpy(sProfileHeader.name,name,sizeof(sProfileHeader.name));
+    sProfileHeader.left=left;sProfileHeader.top=top;
+    sProfileHeader.right=right;sProfileHeader.bottom=bottom;
+    sProfileHeader.dragonBall=dragonBalls!=0;
+    sProfileHeader.seen=SDL_GetTicks();
 }
-
-static RankedSettlement ranked_settlement() {
-    std::lock_guard<std::mutex> guard(sSettlementLock);
-    return sSettlement;
+static void profile_header_draw(const ProfileHeader &header) {
+    if(header.right<=header.left||header.bottom<=header.top)return;
+    static Uint64 nextRequest=0;
+    Bt4ProfileCard card={};
+    if(getenv("BT4_RENDER_TEST")){
+        if(getenv("BT4_RANKED_PREVIEW_LOCAL")) {
+            SDL_strlcpy(card.avatar,"preview-local",sizeof(card.avatar));
+            card.nameColor=5;card.background=6;card.decoration=1;
+        }
+    } else {
+        const int state=Port_ProfileCardView(&card);
+        if(state<=0&&!sProfileEditor&&SDL_GetTicks()>=nextRequest){
+            Port_ProfileCardRequest(nullptr);
+            nextRequest=SDL_GetTicks()+10000;
+        }
+    }
+    const float sx=gUiPresentW/512.0f,sy=gUiPresentH/448.0f;
+    profile_header_card(ImGui::GetBackgroundDrawList(),
+        ImVec2(gUiPresentX+header.left*sx,gUiPresentY+header.top*sy),
+        (header.right-header.left)*sx,(header.bottom-header.top)*sy,header.name,card,header.dragonBall);
 }
-
-static void ranked_settlement_draw(const RankedSettlement &settlement,Uint64 elapsed) {
-    auto *draw=ImGui::GetForegroundDrawList();
-    ImFont *font=ImGui::GetFont();
-    const ImVec2 screen=ImGui::GetIO().DisplaySize;
-    const float u=fminf(screen.x/730.0f,screen.y/610.0f);
-    const float motion=fmaxf(fmaxf(0.0f,1.0f-elapsed/220.0f),fmaxf(0.0f,(float(elapsed)-3830.0f)/370.0f));
-    const float w=283*u,h=99*u;
-    const ImVec2 top(screen.x-w-24*u+motion*motion*(w+32*u),screen.y*0.59f);
-    const ImVec2 bottom(top.x+w,top.y+h);
-    const ImU32 gold=IM_COL32(239,186,58,255),cream=IM_COL32(240,245,237,255);
-    const ImU32 delta=settlement.delta>0?IM_COL32(161,232,142,255):
-                      settlement.delta<0?IM_COL32(255,173,154,255):cream;
-    draw->AddRectFilled(top,bottom,IM_COL32(17,51,57,244),6*u);
-    draw->AddRect(top,bottom,gold,6*u,0,1.4f*u);
-    draw->AddLine(ImVec2(top.x+14*u,top.y+31*u),ImVec2(bottom.x-14*u,top.y+31*u),gold,u);
-    draw->AddText(font,16*u,ImVec2(top.x+14*u,top.y+9*u),cream,PortOnline_Text("Ranked result"));
-    char text[80];
-    SDL_snprintf(text,sizeof(text),PortOnline_Text("%+d points"),settlement.delta);
-    draw->AddText(font,25*u,ImVec2(top.x+14*u,top.y+36*u),delta,text);
-    SDL_snprintf(text,sizeof(text),PortOnline_Text("Total: %d points"),settlement.points);
-    draw->AddText(font,15*u,ImVec2(top.x+14*u,top.y+74*u),cream,text);
+struct RankedToast {Uint64 started=0;int rating=0,delta=0;};
+static RankedToast sRankedToast;
+extern "C" void Port_UiRankedSettlement(int rating,int delta) {
+    std::lock_guard<std::mutex> guard(sBannerLock);
+    sRankedToast={SDL_GetTicks()+1,rating,delta};
 }
-
-static char sBanner[256];
-static Uint64 sBannerUntil; // 0: while the game waits
+extern "C" void Port_UiEncounter(const char *localName,const char *rivalName,const char *region,int latency) {
+    std::lock_guard<std::mutex> guard(sBannerLock);
+    if (!sBanner.local[0] || (!sBanner.rival[0] && rivalName[0])) sBanner.entrance=SDL_GetTicks();
+    SDL_strlcpy(sBanner.local,localName,sizeof(sBanner.local));
+    SDL_strlcpy(sBanner.rival,rivalName,sizeof(sBanner.rival));
+    SDL_strlcpy(sBanner.region,region,sizeof(sBanner.region));
+    sBanner.latency=latency;
+    sBanner.text[0]='\0';
+    sBanner.until=0;
+}
 extern "C" void Port_UiBanner(const char *text, int ms) {
-    if (text != NULL) {
-        SDL_strlcpy(sBanner, PortOnline_Text(text), sizeof(sBanner));
+    std::lock_guard<std::mutex> guard(sBannerLock);
+    if (text != nullptr || ms <= 0) sBanner={};
+    if (text != nullptr) {
+        SDL_strlcpy(sBanner.text, PortOnline_Text(text), sizeof(sBanner.text));
     }
-    if (text == NULL && ms <= 0) {
-        sBanner[0] = '\0';
+    sBanner.until = ms > 0 ? SDL_GetTicks() + (Uint64)ms : 0;
+}
+
+static void encounter_draw(const OnlineBanner &encounter,bool preview=false) {
+    const ImVec2 screen=ImGui::GetIO().DisplaySize;
+    ImDrawList *dl=ImGui::GetForegroundDrawList();
+    const float width=fminf(screen.x * 0.90f, screen.y * 1.10f);
+    const float unit=width / 720.0f;
+    const float motion=fmaxf(0.0f,1.0f-float(SDL_GetTicks()-encounter.entrance)/240.0f);
+    const int ratings[]={preview?18720:Port_ProfileRankedRating(encounter.local),
+                         preview?28573:Port_ProfileRankedRating(encounter.rival)};
+    Bt4ProfileCard cards[2]={};
+    if(preview){
+        SDL_strlcpy(cards[0].avatar,"preview-local",sizeof(cards[0].avatar));
+        SDL_strlcpy(cards[1].avatar,"preview-rival",sizeof(cards[1].avatar));
+        cards[0].hasRankedRecord=cards[1].hasRankedRecord=1;
+        cards[0].rankedWins=142;cards[0].rankedLosses=37;
+        cards[1].rankedWins=208;cards[1].rankedLosses=49;
+        cards[0].nameColor=4;cards[1].nameColor=5;
+    }else if(ratings[0]>=0||ratings[1]>=0){
+        Port_ProfileCardForPlayer(encounter.local,&cards[0]);
+        Port_ProfileCardForPlayer(encounter.rival,&cards[1]);
     }
-    sBannerUntil = ms > 0 ? SDL_GetTicks() + (Uint64)ms : 0;
+    const bool ranked=ratings[0]>=0||ratings[1]>=0;
+    const ImVec2 origin((screen.x-width)*0.5f,screen.y*0.44f-(ranked?151.0f:106.0f)*unit+motion*motion*27.0f*unit);
+    if (!encounter.until)
+        dl->AddRectFilledMultiColor(ImVec2(0,0),screen,IM_COL32(8,19,30,88),IM_COL32(8,19,30,88),
+                                    IM_COL32(4,16,23,140),IM_COL32(4,16,23,140));
+    profile_tbo_panel(dl,origin,ImVec2(origin.x+width,origin.y+(ranked?300:212)*unit),unit);
+    const char *title=encounter.rival[0]?profile_label("Match found","Rival encontrado","Adversário encontrado"):
+        profile_label("Connecting to your rival…","Conectando con tu rival…","Conectando ao adversário…");
+    profile_heading(dl,ImVec2(origin.x+22*unit,origin.y+21*unit),676*unit,44*unit,title);
+    ImFont *font=ImGui::GetFont();
+    const float cardShift=motion*motion*14*unit;
+    const ImVec2 localPos(origin.x+26*unit+cardShift,origin.y+86*unit);
+    if(ranked)profile_ranked_encounter(dl,localPos,unit,encounter.local,ratings[0],cards[0]);
+    else profile_card_player(dl,localPos,285*unit,70*unit,encounter.local);
+    const ImVec2 vs(origin.x+360*unit,origin.y+(ranked?162:121)*unit);
+    profile_frame(dl,ImVec2(vs.x-31*unit,vs.y-23*unit),ImVec2(vs.x+31*unit,vs.y+23*unit),10*unit,
+                  IM_COL32(225,136,24,255),IM_COL32(255,226,131,255),2*unit);
+    const float vsWidth=font->CalcTextSizeA(25*unit,FLT_MAX,0,"VS").x;
+    dl->AddText(font,25*unit,ImVec2(vs.x-vsWidth*0.5f,vs.y-12.5f*unit),IM_COL32(39,23,12,255),"VS");
+    const char *rival=encounter.rival[0]?encounter.rival:profile_label("Rival","Rival","Adversário");
+    const ImVec2 rivalPos(origin.x+409*unit-cardShift,origin.y+86*unit);
+    if(ranked)profile_ranked_encounter(dl,rivalPos,unit,rival,ratings[1],cards[1]);
+    else profile_card_player(dl,rivalPos,285*unit,70*unit,rival);
+    char detail[96]={};
+    if (encounter.latency>=0)
+        SDL_snprintf(detail,sizeof(detail),"%s%s%d ms",encounter.region,encounter.region[0]?"  |  ":"",encounter.latency);
+    else SDL_strlcpy(detail,encounter.region,sizeof(detail));
+    if (detail[0]) {
+        const float size=17*unit;
+        const float measured=font->CalcTextSizeA(size,FLT_MAX,0,detail).x;
+        const float y=origin.y+(ranked?254:168)*unit;
+        dl->AddRectFilled(ImVec2((screen.x-measured)*0.5f-14*unit,y),
+                          ImVec2((screen.x+measured)*0.5f+14*unit,y+28*unit),IM_COL32(10,35,47,235),14*unit);
+        dl->AddText(font,size,ImVec2((screen.x-measured)*0.5f,y+6*unit),IM_COL32(197,234,231,255),detail);
+    }
+}
+
+static void ranked_toast_draw(const RankedToast &toast,Uint64 elapsed) {
+    auto *dl=ImGui::GetForegroundDrawList();
+    const ImVec2 screen=ImGui::GetIO().DisplaySize;
+    const float u=fminf(screen.x/760.0f,screen.y/620.0f),w=350*u,h=147*u;
+    const float motion=fmaxf(fmaxf(0.0f,1.0f-elapsed/240.0f),fmaxf(0.0f,(float(elapsed)-4400.0f)/400.0f));
+    const ImVec2 p(screen.x-w-26*u+motion*motion*(w+30*u),screen.y*0.59f);
+    profile_tbo_panel(dl,p,ImVec2(p.x+w,p.y+h),u);
+    profile_heading(dl,ImVec2(p.x+16*u,p.y+14*u),w-32*u,38*u,
+                    profile_label("Ranked result","Resultado de Ranked","Resultado do Ranked"));
+    ImFont *font=ImGui::GetFont();
+    char detail[112];
+    char variation[64];
+    SDL_snprintf(variation,sizeof(variation),profile_label("%+d points","%+d puntos","%+d pontos"),toast.delta);
+    const ImU32 color=toast.delta>0?IM_COL32(172,244,167,255):toast.delta<0?IM_COL32(255,168,145,255):IM_COL32(213,233,238,255);
+    dl->AddText(font,26*u,ImVec2(p.x+27*u,p.y+65*u),color,variation);
+    SDL_snprintf(detail,sizeof(detail),profile_label("Total: %d points","Total: %d puntos","Total: %d pontos"),toast.rating);
+    dl->AddText(font,17*u,ImVec2(p.x+27*u,p.y+106*u),IM_COL32(216,244,240,255),detail);
+}
+
+static void online_message_draw(const char *text,float position,bool blocking) {
+    const ImVec2 screen=ImGui::GetIO().DisplaySize;
+    ImDrawList *dl=ImGui::GetForegroundDrawList();
+    ImFont *font=ImGui::GetFont();
+    const float u=fminf(screen.x/760.0f,screen.y/620.0f),size=(blocking?21.0f:17.0f)*u;
+    const float wrap=fmaxf(100.0f,screen.x*0.66f);
+    const ImVec2 extent=font->CalcTextSizeA(size,FLT_MAX,wrap,text);
+    const ImVec2 p((screen.x-extent.x)*0.5f-23*u,screen.y*position-(extent.y+34*u)*0.5f);
+    if(blocking)dl->AddRectFilled(ImVec2(0,0),screen,IM_COL32(5,18,29,145));
+    profile_tbo_panel(dl,p,ImVec2(p.x+extent.x+46*u,p.y+extent.y+34*u),u*0.78f);
+    dl->AddText(font,size,ImVec2(p.x+23*u,p.y+16*u),IM_COL32(231,248,242,255),text,nullptr,wrap);
+}
+
+static void tag_encounter_draw() {
+    struct Fighter {char name[32];Bt4ProfileCard card;};
+    Fighter columns[2][10]={};
+    int count[2]={};
+    for (int seat=0;seat<Port_TagCount()&&seat<10;++seat) {
+        if (Port_TagCPU(seat)) continue;
+        const char *name=Port_TagPlayerName(seat);
+        if (!name||!*name) continue;
+        const int team=Port_TagTeam(seat);
+        const int side=team>=0&&team<2?team:(count[0]<=count[1]?0:1);
+        Fighter &entry=columns[side][count[side]++];
+        SDL_strlcpy(entry.name,name,sizeof(entry.name));
+        Port_ProfileCardForTagPlayer(entry.name,&entry.card);
+    }
+    if (count[0]+count[1]<2) return;
+    const ImVec2 screen=ImGui::GetIO().DisplaySize;
+    const float width=fminf(screen.x*0.90f,screen.y*1.10f),u=width/720.0f;
+    const float cardHeight=fminf(52.0f,278.0f/fmaxf(count[0],count[1])-8.0f);
+    const float height=(98.0f+(cardHeight+8.0f)*fmaxf(count[0],count[1]))*u;
+    const ImVec2 origin((screen.x-width)*0.5f,(screen.y-height)*0.5f);
+    ImDrawList *dl=ImGui::GetForegroundDrawList();
+    profile_tbo_panel(dl,origin,ImVec2(origin.x+width,origin.y+height),u);
+    profile_heading(dl,ImVec2(origin.x+22*u,origin.y+21*u),676*u,44*u,
+                    profile_label("Tag Team match","Combate Tag Team","Combate Tag Team"));
+    for (int side=0;side<2;++side)for (int i=0;i<count[side];++i) {
+        const Fighter &fighter=columns[side][i];
+        const ImVec2 p(origin.x+(side?372:23)*u,origin.y+(78+(cardHeight+8)*i)*u);
+        profile_card_draw(dl,p,325*u,cardHeight*u,fighter.name,fighter.card);
+    }
 }
 
 #include "tag_team_menu_ui.inc"
@@ -3585,11 +3904,14 @@ static void chat_draw(void) {
         }
 
         if (sChat) {
-            if (sChatFocus) {
+            Port_MatchChatCheck(names[0]);
+            const auto muteUntil=Bt4MatchChat_MuteUntil(names[0]);
+            if (sChatFocus && !muteUntil) {
                 ImGui::SetKeyboardFocusHere();
                 sChatFocus = false;
             }
             ImGui::SetNextItemWidth(w);
+            ImGui::BeginDisabled(muteUntil!=0);
             if (ImGui::InputText("##chatline", sChatBuf, sizeof(sChatBuf), ImGuiInputTextFlags_EnterReturnsTrue)) {
                 const char *p = sChatBuf;
                 while (*p == ' ') {
@@ -3605,7 +3927,16 @@ static void chat_draw(void) {
                     sChatFocus = true;
                 }
             }
-            ImGui::TextDisabled(sChatSoon ? "1 line/s: Enter to send" : "Enter: send   Esc/Tab: close   Ctrl+V: paste");
+            ImGui::EndDisabled();
+            if (muteUntil != 0) {
+                char date[64]={};
+                SDL_DateTime local={};
+                if (muteUntil>0 && muteUntil<=INT64_MAX/1000000000 &&
+                    SDL_TimeToDateTime(muteUntil*1000000000,&local,true))
+                    SDL_snprintf(date,sizeof(date),"%04d-%02d-%02d %02d:%02d",local.year,local.month,local.day,local.hour,local.minute);
+                if (date[0]) ImGui::TextDisabled(PortOnline_Text("Chat muted until %s."),date);
+                else ImGui::TextDisabled("%s",PortOnline_Text("You are muted."));
+            } else ImGui::TextDisabled(sChatSoon ? "1 line/s: Enter to send" : "Enter: send   Esc: close   Ctrl+V: paste");
         }
     }
     ImGui::End();
@@ -3636,8 +3967,14 @@ static bool frame_build(void) {
         gPortNetMenuRequest = 0;
         set_open(false);
     } else if (sReady && gPortNetMenuRequest) { // Dragon Net Battle was chosen in the game's main menu
+        sProfileEditor=gPortNetMenuRequest==2;
         gPortNetMenuRequest = 0;
         net_open();
+        if (sProfileEditor) {
+            sProfileReloadAppearance=true;
+            Port_ProfileCheckout(-1,nullptr,0);
+            Port_ProfileCardRequest(nullptr);
+        }
     }
     { // BT3_SPEC_PAUSE_AT=<seconds>: testing, a spectator's own pause menu (the game's) opens that long into its match
         static Uint64 since;
@@ -3666,29 +4003,53 @@ static bool frame_build(void) {
     bool overlay = nameOn || songOn;
     bool meter = sReady && meter_on();
     // the players' names under the gauges of an online fight
-    bool names = sReady && Port_NetActive() && BtlChar_FindByObjId(0) != NULL && (Port_NetName(0)[0] != '\0' || Port_NetName(1)[0] != '\0');
+    FpState fightHud={};
+    const bool showCards=Port_Setting("hud_online_cards",1)!=0;
+    const bool showCardPing=Port_Setting("hud_online_ping",1)!=0;
+    // Modern HUD suppresses native gauge draws. Use the same battle snapshot as its Lua HUD.
+    static FpState lastFightHud={};
+    if(PortPanels_Read(&fightHud))lastFightHud=fightHud;
+    const bool onlineHudVisible=!gPortMenuMode&&lastFightHud.gauges;
+    const bool combatPreview=getenv("BT4_RENDER_TEST")&&getenv("BT4_PROFILE_COMBAT_PREVIEW");
+    Bt4DiosHud replayHud={};
+    const bool replayCards=Port_DiosViewerReadHud(&replayHud)!=0;
+    bool names = sReady && showCards && onlineHudVisible &&
+                 (combatPreview || (replayCards&&(replayHud.names[0][0]||replayHud.names[1][0])) ||
+                  (Port_NetActive()&&(Port_NetName(0)[0]!='\0'||Port_NetName(1)[0]!='\0')));
+    TagHudState tagCards={};
+    const bool showTagCard=sReady&&showCards&&onlineHudVisible&&!names&&Port_TagNetwork()&&!PortHud_Hidden()&&
+        PortPanels_TagRead(&tagCards)&&tagCards.count>0;
+    const int tagPhase=Port_TagNetwork()?Port_TagPhase():TT_CLOSED;
+    const bool showTagEncounter=sReady&&!sOpen&&(tagPhase==TT_LOADING||tagPhase==TT_ARMED);
     bool bars = sReady && bars_on();
     bool online = sReady && Port_NetActive() && PortChat_Enabled() && !Port_NetSpectating(); // (a spectator has no one to talk to)
     if (sChat && !online) { // (the match ended while a line was typed)
         chat_close();
     }
     bool chat = online && (sChat || chat_recent());
-    if (sBanner[0] != '\0' && sBannerUntil != 0 && SDL_GetTicks() >= sBannerUntil) {
-        sBanner[0] = '\0';
+    OnlineBanner bannerState;
+    RankedToast rankedToast;
+    ProfileHeader profileHeader;
+    {
+        std::lock_guard<std::mutex> guard(sBannerLock);
+        if (sBanner.until && SDL_GetTicks()>=sBanner.until) sBanner={};
+        bannerState=sBanner;
+        rankedToast=sRankedToast;
+        profileHeader=sProfileHeader;
     }
     bool tagMenu = sReady && sTagMenuOpen;
+    const bool rankedPreview=sReady&&!combatPreview&&getenv("BT4_RENDER_TEST")&&getenv("BT4_RANKED_PREVIEW_LOCAL")&&!getenv("BT4_RENDER_TBO");
+    const bool profileHeaderOn=sReady&&profileHeader.seen&&SDL_GetTicks()-profileHeader.seen<250&&gUiPresentW>0&&gUiPresentH>0;
     bool updateAvailable=updLine[0]!=0;
     extern int gPortMenuMode;
     if(PortHud_Hidden() && !gPortMenuMode)meter=names=chat=bars=notice=false;
     PortVoiceOptions voiceOptions;PortVoice_Options(&voiceOptions);
     PortVoiceState voiceState;PortVoice_State(&voiceState);
     bool voice = sReady && voiceOptions.indicators && (voiceState.sessionMode!=0||(getenv("BT4_RENDER_TEST")&&getenv("BT4_VOICE_ICON_TEST")));
-    bool banner = sReady && sBanner[0] != '\0' && !tagMenu;
+    bool banner = sReady && (bannerState.local[0]||bannerState.text[0]) && !tagMenu;
     Uint64 now = SDL_GetTicks();
-    const RankedSettlement settlement=ranked_settlement();
-    const Uint64 settlementElapsed=settlement.started?now+1-settlement.started:4200;
-    const bool showSettlement=sReady&&!sOpen&&!tagMenu&&settlementElapsed<4200&&
-        (gPortMenuMode||!PortHud_Hidden());
+    const Uint64 toastElapsed=rankedToast.started?now+1-rankedToast.started:4800;
+    const bool showRankedToast=sReady&&!sOpen&&!tagMenu&&toastElapsed<4800&&(gPortMenuMode||!PortHud_Hidden());
     DragonBallNotice ballNotice = dragon_ball_notice();
     Uint64 ballElapsed = now - ballNotice.started;
     bool ballNoticeOn = sReady && !gPortMenuMode && !sOpen && !PortHud_Hidden() &&
@@ -3707,10 +4068,20 @@ static bool frame_build(void) {
     if(PortHud_Hidden() && !gPortMenuMode)voice=banner=saving=false;
     if(PortHud_Hidden() && !gPortMenuMode)watched=false;
     bool mods = sReady && Mods_HudActive() && !PortHud_Hidden();
+    EmoteWheelView wheels[2] = {};
+    bool emoteWheel = false;
+    if (sReady && !sOpen && !sQuit && !sChat && gUiPresentW > 0 && gUiPresentH > 0) {
+        for (int pad=0; pad<2; ++pad) {
+            auto &wheel = wheels[pad];
+            wheel.visible = PortInput_EmoteWheelView(pad,wheel.slots,&wheel.selected,&wheel.split);
+            emoteWheel |= wheel.visible;
+        }
+    }
     meter_count();
     sBuilt = false;
     UiA11y_Frame(sReady && sOpen && !sQuit, !sQuit);
-    if (!sReady || (!sOpen && !sQuit && !sUpdPromptOpen && !sUpdPromptQueued && !notice && !overlay && !meter && !names && !bars && !chat && !banner && !showSettlement && !ballNoticeOn && !saving && !tagMenu && !voice && !watched && !updateAvailable && !mods)) {
+    const bool profileFlagAudit=getenv("BT4_RENDER_TEST") && getenv("BT4_PROFILE_FLAG_AUDIT");
+    if (!sReady || (!profileFlagAudit && !sOpen && !sQuit && !sUpdPromptOpen && !sUpdPromptQueued && !notice && !overlay && !meter && !names && !showTagCard && !showTagEncounter && !showRankedToast && !bars && !chat && !banner && !ballNoticeOn && !saving && !tagMenu && !voice && !watched && !updateAvailable && !mods && !rankedPreview && !profileHeaderOn && !emoteWheel)) {
         return false;
     }
     if (sPadHold && sCapKind != 2) { // a binding was taken: the controller works the window again once nothing is held
@@ -3749,6 +4120,17 @@ static bool frame_build(void) {
     ImGui_ImplSDL3_NewFrame();
     ui_scale_apply(); // (the window's size is known from here)
     ImGui::NewFrame();
+    if (profileFlagAudit) {
+        static int frames;
+        ImGui::Begin("##bt4-profile-flag-audit");
+        const bool loaded=profile_country_flag(ImGui::GetWindowDrawList(),0,ImGui::GetCursorScreenPos(),32);
+        ImGui::End();
+        if (!loaded) exit(4);
+        if (++frames == 4) {
+            fprintf(stderr,"BT4 flags PASS: atlas uploaded and rendered across multiple frames\n");
+            exit(0);
+        }
+    }
     update_prompt_draw();
     // The mouse pointer is hidden over the game's picture and shown with a window of this file that takes the mouse:
     // the settings, the online windows, the question before the game closes, a chat line being typed (setting
@@ -3759,10 +4141,26 @@ static bool frame_build(void) {
     if (bars) {
         bars_draw();
     }
+    if (profileHeaderOn) profile_header_draw(profileHeader);
     if(mods)ModsUi_Draw(); // The player's Hide HUD choice also hides script overlays.
     if (sOpen) {
-        if (sNet) {
-            build_net();
+        if (hudPlacementOpen) {
+            hud_placement_editor();
+        } else if (sNet&&sProfileEditor) {
+            build_profile_editor();
+        } else if (sNet) {
+            char reason[768];
+            if (Bt4Signal_Ban(reason,sizeof(reason))) {
+                static bool cleaned=false;
+                if (!cleaned) {
+                    Port_LobbyCancel();
+                    Port_LobbyDo(LOBBY_LEAVE,0,0);
+                    cleaned=true;
+                }
+                ban_draw(reason);
+            } else {
+                build_net();
+            }
         } else {
             build();
         }
@@ -3777,63 +4175,53 @@ static bool frame_build(void) {
     if (chat) {
         chat_draw();
     }
-    if (names && GsDraw_HudShown() && gUiPresentW > 0 && gUiPresentH > 0) { // (with the HUD: not over an intro)
+    if (names && gUiPresentW > 0 && gUiPresentH > 0) {
         // Under each side's health bar (the game's 512 x 448 page: the bars end at about y 50). The left place is
         // side 0's, or this player's own side when the HUD's sides are swapped.
-        ImDrawList *dl = ImGui::GetBackgroundDrawList();
-        float sx = (float)gUiPresentW / 512.0f, sy = (float)gUiPresentH / 448.0f;
-        float size = 15.0f * sy;
-        ImFont *font = ImGui::GetFont();
-        for (int place = 0; place < 2; place++) {
-            const char *text = Port_NetName(place ^ Port_HudSwap());
-            if (text[0] == '\0') {
-                continue;
-            }
-            ImVec2 ts = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
-            // 106 of the HUD's own pixels in from its outer edge: clear of the panel of a team's waiting fighters,
-            // which reaches to about 100 (the name sat on it at 62: reported). The HUD is narrowed in a wide
-            // picture and sits at the edges or about the middle (gs_draw.c), and the name goes with it.
-            float narrow = Port_IsWide() ? 1333.333f / (float)Port_AspectMilli() : 1.0f;
-            float in = Port_HudLayout() == 2 ? 256.0f + (106.0f - 256.0f) * narrow : 106.0f * narrow;
-            float x = place == 0 ? (float)gUiPresentX + in * sx : (float)gUiPresentX + (512.0f - in) * sx - ts.x;
-            float y = (float)gUiPresentY + 56.0f * sy;
-            for (int ox = -1; ox <= 1; ox++) {
-                for (int oy = -1; oy <= 1; oy++) {
-                    if (ox != 0 || oy != 0) {
-                        dl->AddText(font, size, ImVec2(x + (float)ox * 1.5f, y + (float)oy * 1.5f), IM_COL32(0, 0, 0, 220), text);
-                    }
-                }
-            }
-            dl->AddText(font, size, ImVec2(x, y), IM_COL32(255, 255, 255, 255), text);
+        int type=0,dp,timeLimit;
+        if(!replayCards)Port_NetRules(&type,&dp,&timeLimit);
+        const float narrow=Port_IsWide()?1333.333f/(float)Port_AspectMilli():1.0f;
+        const int swap=Port_HudSwap();
+        int ping[2];
+        if(combatPreview){ping[0]=36;ping[1]=82;}
+        else if(replayCards){ping[0]=replayHud.ping[0];ping[1]=replayHud.ping[1];}
+        else Port_NetHudLatency(ping);
+        profile_duel_cards_draw(gUiPresentX,gUiPresentY,gUiPresentW,gUiPresentH,narrow,Port_HudLayout()==2,
+                                type!=0,Port_ModernHudActive()!=0,
+                                combatPreview?"NauTaro":replayCards?replayHud.names[swap]:Port_NetName(swap),
+                                combatPreview?"Astra":replayCards?replayHud.names[swap^1]:Port_NetName(swap^1),
+                                ping[swap],ping[swap^1],showCardPing,combatPreview);
+    }
+    if (showTagCard&&gUiPresentW>0&&gUiPresentH>0) {
+        const float sx=gUiPresentW/512.0f,sy=gUiPresentH/448.0f;
+        ImDrawList *dl=ImGui::GetBackgroundDrawList();
+        for (int pane=0;pane<(tagCards.split?2:1);++pane) {
+            const int actor=tagCards.split?tagCards.views[pane]:tagCards.view;
+            if (actor<0||actor>=tagCards.count||actor>=10||tagCards.actor[actor].cpu) continue;
+            const char *name=Port_TagPlayerName(actor);
+            if (!name||!*name) continue;
+            Bt4ProfileCard card={};
+            Port_ProfileCardForTagPlayer(name,&card);
+            const ImVec2 p=hud_placement_position(HUD_PLACE_TAG_ONLINE_1+pane,
+                ImVec2(gUiPresentX+(pane?278:58)*sx,gUiPresentY+(tagCards.split?51:76)*sy),sx,sy);
+            const bool ownPing=showCardPing&&actor==TagBattle_LocalActor()&&Port_TagPing()>=0;
+            profile_combat_card(dl,p.x,p.y,(ownPing?110:88)*sx,19*sy,name,card,false,ownPing?Port_TagPing():-1,ownPing);
         }
     }
     if (tagMenu)tag_menu_draw();
-    if (banner) { // the start of an online match (Port_UiBanner): in the middle, large, outlined
-        ImGuiIO &io = ImGui::GetIO();
-        ImDrawList *dl = ImGui::GetForegroundDrawList();
-        ImFont *font = ImGui::GetFont();
-        float size = ImGui::GetFontSize() * (io.DisplaySize.y >= 900.0f ? 2.0f : 1.6f);
-        float wrap = io.DisplaySize.x * 0.8f;
-        ImVec2 extent = font->CalcTextSizeA(size, FLT_MAX, wrap, sBanner);
-        float x = (io.DisplaySize.x - extent.x) * 0.5f, y = (io.DisplaySize.y - extent.y) * 0.5f;
-        if (sBannerUntil == 0) { // still waiting: the picture dimmed
-            dl->AddRectFilled(ImVec2(0.0f, 0.0f), io.DisplaySize, IM_COL32(0, 0, 0, 150));
-        }
-        dl->AddRectFilled(ImVec2(x - size, y - size * 0.6f), ImVec2(x + extent.x + size, y + extent.y + size * 0.6f), IM_COL32(10, 14, 40, 210),
-                          size * 0.4f);
-        for (int ox = -1; ox <= 1; ox++) {
-            for (int oy = -1; oy <= 1; oy++) {
-                if (ox != 0 || oy != 0) {
-                    dl->AddText(font, size, ImVec2(x + (float)ox * 2.0f, y + (float)oy * 2.0f), IM_COL32(0, 0, 0, 230), sBanner, NULL, wrap);
-                }
-            }
-        }
-        dl->AddText(font, size, ImVec2(x, y), IM_COL32(255, 236, 120, 255), sBanner, NULL, wrap);
-    }
-    if(showSettlement)ranked_settlement_draw(settlement,settlementElapsed);
+    if (rankedPreview) {
+        OnlineBanner example;
+        SDL_strlcpy(example.local,"TrunksGT",sizeof(example.local));
+        SDL_strlcpy(example.rival,"Astra",sizeof(example.rival));
+        example.latency=38;
+        encounter_draw(example,true);
+    } else if (showTagEncounter) tag_encounter_draw();
+    else if (banner && bannerState.local[0]) encounter_draw(bannerState);
+    else if (banner) online_message_draw(bannerState.text,0.46f,bannerState.until==0);
     if (ballNoticeOn) {
         dragon_ball_notice_draw(ballNotice, ballElapsed);
     }
+    if (showRankedToast) ranked_toast_draw(rankedToast,toastElapsed);
     if (saving) {
         save_icon_draw(now);
     }
@@ -3850,16 +4238,7 @@ static bool frame_build(void) {
         }
         ImGui::End();
     }
-    if (notice) { // a line over the picture for a few seconds (the end of an online match)
-        ImGuiIO &io = ImGui::GetIO();
-        ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.12f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-        ImGui::SetNextWindowBgAlpha(0.85f);
-        if (ImGui::Begin("##notice", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
-                                               ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoSavedSettings)) {
-            ImGui::TextUnformatted(sNotice);
-        }
-        ImGui::End();
-    }
+    if (notice) online_message_draw(sNotice,replayCards?0.83f:0.12f,false);
     if (overlay && gUiPresentW > 0 && gUiPresentH > 0) {
         /* Each name's rectangle is in the game's 512x448 pixels: map it through the picture's rectangle in the
            window (the letterbox gs_gpu.c just blitted into). */
@@ -3889,6 +4268,7 @@ static bool frame_build(void) {
             }
         }
     }
+    for (int pad=0; pad<2; ++pad) draw_emote_wheel(wheels[pad],pad);
     voice_indicator_draw();
     ImGui::Render();
     return true;

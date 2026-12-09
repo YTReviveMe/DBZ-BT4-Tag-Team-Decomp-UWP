@@ -184,7 +184,6 @@ int __wrap_main(int argc, char **argv) {
     void *base = tib->StackBase, *limit = tib->StackLimit;
 #endif
     uint8_t *stack;
-
 #ifdef BT3_UWP
     extern int PortUwp_InitStorage(void);
     extern const char *PortUwp_StorageError(void);
@@ -194,7 +193,6 @@ int __wrap_main(int argc, char **argv) {
     }
     Port_MapMemory();
 #endif
-
     sArgc = argc;
     sArgv = argv;
     if (getenv("BT3_SIGN_TEST") != NULL) { /* testing the build key's signature (gs/net_match.c): prints and ends */
@@ -629,6 +627,18 @@ unsigned Port_GameBigAlloc(int size) {
     (void)size;
     return 0;
 #endif
+}
+
+unsigned Port_GameBigCapacity(unsigned addr) {
+#if PORT_LOW_REGION
+    if (sLowArena != NULL && addr >= Port_Addr(sLowArena) + 16 && addr < Port_Addr(sLowNext)) {
+        const uint64_t *header = (const uint64_t *)Port_Ptr(addr) - 2;
+        return (unsigned)(header[0] - 16);
+    }
+#else
+    (void)addr;
+#endif
+    return 0;
 }
 
 /* 1 if `addr` was such a block (it is given back); 0: it is the game heap's (Heap_Free goes on). */

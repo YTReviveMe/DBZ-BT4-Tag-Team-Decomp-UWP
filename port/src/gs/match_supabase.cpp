@@ -15,20 +15,57 @@
 #include <atomic>
 #include <vector>
 #include "match_supabase.h"
+#include "profile_cards.h"
+#include "tag_team_p2p.h"
 #include "net_lobby.h"
 #include "../../include/tag_team.h"
 #include "supabase_signal.h"
 #include "voice.h"
 #include "update_sign.h"
+extern "C" void Bt4MatchChat_Log(const char *,const char *,const char *,const char *);
+extern "C" void Bt4MatchChat_Check(const char *);
 extern "C" void Port_RankedShutdown(void);
 #define JSON_NOEXCEPTION
 #include "../../third_party/voice/json.hpp"
 using Dj=nlohmann::json;
+#include "profile_image_codec.inc"
+#include "../../include/bt4_version.h"
+#include "../../include/bt4_dios_tube.h"
+#include "dios_preview.inc"
 namespace {
 std::mutex lock;unsigned serial=20000;
 std::string text(const Dj &j,const char *key){auto p=j.find(key);return p!=j.end()&&p->is_string()?p->get<std::string>():std::string();}
 unsigned number(const Dj &j,const char *key){auto p=j.find(key);return p!=j.end()&&p->is_number_unsigned()?p->get<unsigned>():0;}
 bool jsonFlag(const Dj &j,const char *key){auto p=j.find(key);return p!=j.end()&&p->is_boolean()&&p->get<bool>();}
+Bt4ProfileCard profileCard(const Dj &card){
+    Bt4ProfileCard result={int(std::min(7u,number(card,"name_color"))),int(std::min(7u,number(card,"background"))),
+                          jsonFlag(card,"premium")?int(std::min(6u,number(card,"decoration"))):0,jsonFlag(card,"premium"),
+                          jsonFlag(card,"checkout_available"),{},{},{},{}};
+    const auto rgb=card.find("name_rgb");
+    if(rgb!=card.end()&&rgb->is_number_unsigned()&&rgb->get<unsigned>()<=0xffffff){
+        result.nameRgb=rgb->get<unsigned>();
+        result.hasNameRgb=1;
+    }
+    const auto bannerRgb=card.find("banner_rgb");
+    if(bannerRgb!=card.end()&&bannerRgb->is_number_unsigned()&&bannerRgb->get<unsigned>()<=0xffffff){
+        result.bannerRgb=bannerRgb->get<unsigned>();
+        result.hasBannerRgb=1;
+    }
+    const auto country=text(card,"country");
+    if (country.size()==2 && country[0]>='A' && country[0]<='Z' &&
+        country[1]>='A' && country[1]<='Z') memcpy(result.country,country.c_str(),3);
+    const auto media=card.find("media");
+    if(media!=card.end()&&media->is_object()){
+        auto copy=[&](char (&out)[37],const char *kind){
+            const std::string id=text(*media,kind);
+            if(id.size()==36&&id.find_first_not_of("0123456789abcdef-")==std::string::npos)
+                memcpy(out,id.c_str(),37);
+        };
+        copy(result.avatar,"avatar");
+        if(result.premium){copy(result.motion,"motion");copy(result.banner,"banner");copy(result.bannerMotion,"banner_motion");}
+    }
+    return result;
+}
 struct Discovery {
     unsigned generation=0,init=0,countsRequest=0,tagCountsRequest=0,reconcile=0;bool on=false,waiting=false,refreshRoom=false;
     Bt4DiscoveryStatus status={};Dj descriptor,profile,localAddresses;std::string wire,content;
@@ -46,11 +83,20 @@ struct Discovery {
     bool ranked=false,sawFight=false,reportPending=false;
     unsigned outcomeTick=0,reportSerial=0;int outcomeBits=0,reportState=0;
     int resultRating=0,resultDelta=0;
+    int replayPing=-1;
+    Uint64 performanceStart=0,performanceWindow=0,performanceNext=0;
+    unsigned performanceTick=0,performanceLowMs=0,performanceRequest=0;
+    bool performanceDone=false,performanceCancel=false;
     Uint64 reportAt=0;Dj report,characters;
     unsigned rockCandidate=0,rockCandidateTick=0;
     bool rockSubmitted=false,quick=false,rockRoundEnded=false;
 } d;
 bool rankedNext=false;
+int rankedFighterNext=-1;
+int rankedPointsFilter=0;
+std::string rankedRematchNext;
+std::atomic<int> rankedRound{0};
+bool rankedRegionOnly=true;
 std::atomic<bool> rankedActive{false};
 std::atomic<bool> rankedRocksAvailable{false};
 std::atomic<unsigned> rankedRockSeed{0};
@@ -74,6 +120,13 @@ struct RankedRockProof {
     Uint64 next=0,until=0;
 };
 std::deque<RankedRockProof> rankedRockProofs;
+struct DiosUpload {
+    std::string project;
+    Dj replay, clip;
+    unsigned request=0;
+    Uint64 next=0, until=0;
+};
+std::deque<DiosUpload> diosUploads;
 struct RankedSettlement {int rating,delta;bool review;};
 std::deque<RankedSettlement> rankedSettlements;
 std::atomic<bool> settlementReady{false};
@@ -104,6 +157,23 @@ void watchStep(Uint64 now){
         Dj e=Dj::parse(raw,nullptr,false);if(!e.is_object())continue;
         if(characterReply(e,now))continue;
         const unsigned reply = number(e,"serial");
+        auto upload=std::find_if(diosUploads.begin(),diosUploads.end(),
+                                 [reply](const DiosUpload &item){return reply&&item.request==reply;});
+        if(upload!=diosUploads.end()){
+            upload->request=0;
+            const auto body=e.find("body");
+            if(body==e.end()||!body->is_object())continue;
+            const auto status=text(*body,"state"), error=text(*body,"error");
+            if(getenv("BT4_SIGNAL_DIAGNOSTICS"))
+                fprintf(stderr,"bt4: Dios Tube %s result=%s %s\n",upload->replay.is_null()?"clip":"replay",status.c_str(),error.c_str());
+            if(status=="mismatch"||error=="BAD_REPLAY_RECORD")upload->until=0;
+            if(status=="waiting"||status=="ready"){
+                if(upload->replay.is_null())upload->until=0;
+                else upload->replay=Dj();
+                upload->next=now;
+            }
+            continue;
+        }
         auto proof = std::find_if(rankedRockProofs.begin(),rankedRockProofs.end(),
                                   [reply](const RankedRockProof &p){return reply && p.request==reply;});
         if(proof!=rankedRockProofs.end()){
@@ -174,6 +244,18 @@ void watchStep(Uint64 now){
     }
     rankedRockProofs.erase(std::remove_if(rankedRockProofs.begin(),rankedRockProofs.end(),
         [now](const RankedRockProof &p){return now>=p.until;}),rankedRockProofs.end());
+    for(auto &item:diosUploads){
+        if(now>=item.until||now<item.next||item.project!=Bt4Signal_Project())continue;
+        const bool sendingReplay=!item.replay.is_null();
+        if(!sendingReplay&&item.clip.is_null()){item.until=0;continue;}
+        const auto payload=(sendingReplay?item.replay:item.clip).dump();
+        const unsigned request=++watchSerial;
+        if(Bt4Signal_Command(5,request,sendingReplay?"dios_tube_submit":"dios_tube_preview_save",payload.c_str())){
+            item.request=request;item.next=now+45000;
+        }else item.next=now+3000;
+    }
+    diosUploads.erase(std::remove_if(diosUploads.begin(),diosUploads.end(),
+        [now](const DiosUpload &item){return now>=item.until;}),diosUploads.end());
     characterStep(now);
     rankedWatches.erase(std::remove_if(rankedWatches.begin(),rankedWatches.end(),[&](const RankedWatch &w){return w.until&&now>=w.until;}),rankedWatches.end());
 }
@@ -227,6 +309,7 @@ void error(const std::string &code){
         code=="UPDATE_REQUIRED"?"This is an old or incompatible version. Please update the complete BT4 launcher.":
         code=="AUTH_REQUIRED"?"Online sign-in failed. Check your connection and try again.":
         code=="NICKNAME_REQUIRED"?"Choose a nickname before playing online.":
+        code=="RANKED_REMATCH_UNAVAILABLE"?"The Ranked rematch is no longer available.":
         code=="ROOM_ROUTE_EXPIRED"?"This room code belongs to an older online route. Ask the host for a new code.":
         code=="ROUTE_CHANGED"||code=="ROUTE_REFRESH_REQUIRED"||code=="ROUTE_RECOVERING"?"The online room service is changing over. Wait a moment and try again.":
         code=="BAD_REQUEST"||code=="BAD_PROFILE"||code=="BAD_CAPACITY"?"The room settings are invalid. Review them and try again.":
@@ -299,7 +382,9 @@ bool takeSignal(const Dj &body){
 void metadata(const Dj &body){
     auto generation=text(body,"generation");if(generation.empty())return;
     if(d.descriptor.is_object()&&!text(d.descriptor,"generation").empty()&&generation!=text(d.descriptor,"generation"))return;
-    d.descriptor=body;d.waiting=false;auto members=body.find("members");if(members==body.end()||!members->is_array())return;
+    const bool admitted=!d.descriptor.is_object();
+    d.descriptor=body;d.waiting=false;
+    if(d.ranked)rankedRound=int(std::min(number(body,"ranked_round"),3u));auto members=body.find("members");if(members==body.end()||!members->is_array())return;
     if((d.ranked||d.quick)&&!d.rockRoundEnded){
         const unsigned seed=number(body,d.ranked?"ranked_rock_seed":"quick_rock_seed");
         if(seed && seed<=8388608)rankedRockSeed=seed;
@@ -314,6 +399,9 @@ void metadata(const Dj &body){
     }
     PortVoice_P2PSession(1,body.dump().c_str(),nullptr,0);
     unsigned self=number(body,"self");std::string nonce;for(char c:generation)if(c!='-')nonce+=c;
+    if(admitted&&(d.quick||d.ranked))for(const auto &member:*members){
+        if(self&&number(member,"peer")==self)Bt4MatchChat_Check(text(member,"name").c_str());
+    }
     if(d.turnState==Discovery::NoPeer&&self&&members->size()>1){
         d.turnRequest=++serial;
         auto args=Dj{{"generation",generation}}.dump();
@@ -363,6 +451,14 @@ void pump(){
                     d.turnState=Discovery::Finished;
                     if(d.descriptor.is_object()){auto current=d.descriptor;metadata(current);}
                 }
+                continue;
+            }
+            if(d.performanceRequest&&reply==d.performanceRequest){
+                d.performanceRequest=0;
+                const auto state=text(*body,"state");
+                d.performanceCancel=state=="cancelled";
+                d.performanceDone=d.performanceCancel||state=="expired"||state=="completed";
+                if(d.performanceCancel)watchFinish(false);
                 continue;
             }
             if(d.reportSerial&&reply==d.reportSerial){
@@ -433,15 +529,19 @@ extern "C" int Bt4Discovery_Begin(unsigned generation,int role,int protocol,uint
     Dj local=Dj::parse(addresses,nullptr,false);if(!local.is_array()||local.empty()||local.size()>4)return 0;
     d.generation=generation;d.on=true;d.waiting=false;d.status={};d.status.state=1;d.descriptor=Dj();d.addresses.clear();d.announced.clear();d.localAddresses=local;
     d.announcements.clear();d.retryAt.clear();d.earlySignals.clear();d.reconcile=0;d.reconcileAt=0;d.refreshRoom=false;
-    d.ranked=rankedNext&&role==3;rankedNext=false;d.sawFight=false;d.reportPending=false;
+    d.ranked=rankedNext&&role==3;rankedNext=false;rankedRound=0;d.sawFight=false;d.reportPending=false;
     rankedActive=d.ranked;
     rankedRockSeed=0;d.rockCandidate=d.rockCandidateTick=0;d.rockSubmitted=d.rockRoundEnded=false;
     d.quick=role==3&&!d.ranked;
-    d.outcomeTick=d.reportSerial=0;d.outcomeBits=d.reportState=0;d.reportAt=0;d.report=Dj();d.characters=Dj();
+    d.outcomeTick=d.reportSerial=0;d.outcomeBits=d.reportState=0;d.reportAt=0;d.report=Dj();d.characters=Dj();clipEpoch=0;
     d.resultRating=d.resultDelta=0;
+    d.replayPing=-1;
+    d.performanceStart=d.performanceWindow=d.performanceNext=0;
+    d.performanceTick=d.performanceLowMs=d.performanceRequest=0;
+    d.performanceDone=d.performanceCancel=false;
     char hash[17];snprintf(hash,sizeof(hash),"%016llx",(unsigned long long)content);d.content=hash;d.wire="bt4-duel-"+std::to_string(protocol);
     if(d.ranked){
-        d.wire+=":result2";
+        d.wire+=":result2:noring1";
         if(rankedRocksAvailable)d.wire+=":rock1";
     }
     d.profile={{"mode",role==5?"lobby":"duel"},{"wire",d.wire},{"content",d.content},{"rules",queue&&*queue?queue:"S"},{"name",std::string(name).substr(0,19)},{"capacity",role==5?LOBBY_SLOTS:LOBBY_CLASSIC_SLOTS}};
@@ -450,8 +550,17 @@ extern "C" int Bt4Discovery_Begin(unsigned generation,int role,int protocol,uint
         if(nextTournament)d.profile["rules"]="public-tournament";
         nextListed=nextTournament=false;
     }
-    if(d.ranked){d.profile["ruleset"]="solo";d.profile["rules"]="S";d.profile["abandonment_version"]=2;}
-    if(d.quick)d.profile["rock_version"]=1;
+    if(d.ranked){
+        static const char *const choices[]={"similar","higher","any"};
+        d.profile["ruleset"]="solo";d.profile["rules"]="S";
+        d.profile["abandonment_version"]=2;d.profile["ranked_version"]=2;
+        d.profile["points_filter"]=choices[rankedPointsFilter];
+        d.profile["region_filter"]=rankedRegionOnly;
+        if(rankedFighterNext>=0)d.profile["fighter"]=rankedFighterNext;
+        if(!rankedRematchNext.empty())d.profile["rematch"]=rankedRematchNext;
+        rankedRematchNext.clear();
+    }
+    rankedFighterNext=-1;
     d.began=SDL_GetTicks();d.leaseAt=d.began+60000;
     if(!Bt4Signal_Open()){d.on=false;rankedActive=false;return 0;}
     // Explicit reset precedes the new admission in the single HTTP queue.
@@ -513,7 +622,67 @@ extern "C" void Bt4Discovery_End(unsigned generation){std::lock_guard<std::mutex
     if(d.waiting)rpc("cancel",Dj::object());
     if(d.ranked&&d.sawFight){auto m=text(d.descriptor,"generation");for(auto &w:rankedWatches)if(w.match==m&&!w.until){w.until=SDL_GetTicks()+120000;w.next=0;}}
     Dj leave=Dj::object();auto generationId=text(d.descriptor,"generation");if(!generationId.empty())leave["generation"]=generationId;
-    rpc("leave",leave);d.earlySignals.clear();d.on=false;d.turn={};d.turnRequest=0;rankedActive=false;rankedRockSeed=0;}
+    rpc("leave",leave);d.earlySignals.clear();d.on=false;d.turn={};d.turnRequest=0;rankedActive=false;rankedRockSeed=0;clipEpoch=0;}
+extern "C" void Port_ProfileCardForPlayer(const char *name,Bt4ProfileCard *out){
+    *out={};
+    std::lock_guard<std::mutex> guard(lock);
+    if(!d.on||!name||!*name)return;
+    const auto members=d.descriptor.find("members");
+    if(members==d.descriptor.end()||!members->is_array())return;
+    for(const auto &member:*members){
+        if(text(member,"name")!=name||text(member,"role")!="player")continue;
+        const auto card=member.find("card");
+        if(card!=member.end()&&card->is_object())*out=profileCard(*card);
+        const auto wins=member.find("wins"), losses=member.find("losses");
+        if(wins!=member.end()&&losses!=member.end()&&wins->is_number_integer()&&losses->is_number_integer()){
+            out->rankedWins=int(std::clamp(wins->get<double>(),0.0,1000000.0));
+            out->rankedLosses=int(std::clamp(losses->get<double>(),0.0,1000000.0));
+            out->hasRankedRecord=1;
+        }
+        break;
+    }
+}
+extern "C" int Port_ProfileRankedRating(const char *name){
+    if(!name||!*name)return -1;
+    std::lock_guard<std::mutex> guard(lock);
+    if(!d.on||!d.ranked)return -1;
+    const auto members=d.descriptor.find("members");
+    if(members==d.descriptor.end()||!members->is_array())return -1;
+    for(const auto &member:*members){
+        if(text(member,"name")!=name||text(member,"role")!="player")continue;
+        const auto rating=member.find("rating");
+        if(rating!=member.end()&&rating->is_number_unsigned())
+            return int(std::min(100000u,rating->get<unsigned>()));
+    }
+    return -1;
+}
+extern "C" void Port_ProfileCardForTagPlayer(const char *name,Bt4ProfileCard *out){
+    *out={};
+    if(!name||!*name)return;
+    // The RTC worker only changes the descriptor when Cloudflare sends a roster.
+    // Recheck at a bounded rate and keep JSON out of the render loop.
+    static std::string known;
+    static std::map<std::string,Bt4ProfileCard> cards;
+    static Uint64 next=0;
+    const Uint64 now=SDL_GetTicks();
+    if(now>=next){
+        next=now+250;
+        char data[8192]={};
+        if(!TagPeer_Descriptor(data,sizeof(data)))data[0]=0;
+        if(known!=data){
+            known=data;
+            cards.clear();
+            const auto parsed=Dj::parse(known,nullptr,false);
+            const auto members=parsed.find("members");
+            if(members!=parsed.end()&&members->is_array())for(const auto &member:*members){
+                const auto card=member.find("card");
+                if(card!=member.end()&&card->is_object())cards.emplace(text(member,"name"),profileCard(*card));
+            }
+        }
+    }
+    const auto profile=cards.find(name);
+    if(profile!=cards.end())*out=profile->second;
+}
 extern "C" int Bt4Discovery_Counts(int protocol,uint64_t content,int out[5]){
     std::lock_guard<std::mutex> g(lock);if(!out)return 0;pump();Uint64 now=SDL_GetTicks();
     if(!d.lastCounts||now-d.lastCounts>=30000){d.lastCounts=now;char hash[17];snprintf(hash,sizeof(hash),"%016llx",(unsigned long long)content);d.countsRequest=++serial;
@@ -527,6 +696,50 @@ extern "C" int Bt4Discovery_TagCounts(uint64_t content,int out[3]){
     for(int i=0;i<3;++i)out[i]=d.tagCounts[i];return d.tagCountsKnown;
 }
 extern "C" void Port_RankedSearch(int selected){std::lock_guard<std::mutex> g(lock);rankedNext=selected!=0;}
+extern "C" void Port_RankedSetFighter(int fighter){
+    std::lock_guard<std::mutex> g(lock);rankedFighterNext=fighter;
+}
+extern "C" int Port_RankedQueuedPicks(int picks[2]){
+    std::lock_guard<std::mutex> g(lock);
+    if(!d.ranked||!d.on||!picks||!d.descriptor.is_object())return 0;
+    const auto values=d.descriptor.find("ranked_picks");
+    if(values==d.descriptor.end()||!values->is_array()||values->size()!=2)return 0;
+    for(int i=0;i<2;i++){
+        if(!(*values)[i].is_number_integer())return 0;
+        const auto id=(*values)[i].get<int>();
+        if(id<0||id>=250||(id>=161&&id<=164))return 0;
+        picks[i]=id;
+    }
+    return 1;
+}
+extern "C" void Port_RankedSearchFilter(int points,int localRegion){
+    std::lock_guard<std::mutex> guard(lock);
+    rankedPointsFilter=std::clamp(points,0,2);
+    rankedRegionOnly=localRegion!=0;
+}
+extern "C" int Port_RankedRematchRounds(void){return rankedRound.load();}
+extern "C" int Port_RankedPrepareRematch(void){
+    std::lock_guard<std::mutex> guard(lock);
+    if(!d.ranked||rankedRound<1||rankedRound>=3)return 0;
+    rankedRematchNext=text(d.descriptor,"generation");
+    return !rankedRematchNext.empty();
+}
+extern "C" void Port_MatchChatLog(const char *local,const char *rival,const char *line){
+    std::string match;
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        if(!d.on||(!d.ranked&&!d.quick))return;
+        match=text(d.descriptor,d.ranked?"generation":"code");
+    }
+    Bt4MatchChat_Log(match.c_str(),local,rival,line);
+}
+extern "C" void Port_MatchChatCheck(const char *player){
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        if(!d.on||(!d.ranked&&!d.quick))return;
+    }
+    Bt4MatchChat_Check(player);
+}
 extern "C" int Port_RankedActive(void){return rankedActive.load();}
 extern "C" int Port_RankedRivalPoints(const char *name){
     if(!name||!*name)return -1;
@@ -579,6 +792,77 @@ extern "C" int Port_RankedResult(int *rating,int *delta){
     std::lock_guard<std::mutex> g(lock);
     if(rating)*rating=d.resultRating;if(delta)*delta=d.resultDelta;return d.reportState;
 }
+extern "C" const void *BattleReplay_RankedInputs(void);
+extern "C" int BattleReplay_RankedField(int);
+extern "C" void Port_NetHudLatency(int *);
+
+static Dj rankedReplayRecord(const std::string &id){
+    const auto *data=static_cast<const unsigned char *>(BattleReplay_RankedInputs());
+    if(!data)return Dj();
+    constexpr unsigned trackSize=0xD2F8,countOffset=0xD2F0,buttonsOffset=0x4650;
+    uint32_t counts[2];
+    for(unsigned side=0;side<2;++side)std::memcpy(&counts[side],data+side*trackSize+countOffset,4);
+    const unsigned frames=std::max(counts[0],counts[1]);
+    if(std::min(counts[0],counts[1])<30||frames>BT4_DIOS_MAX_FRAMES)return Dj();
+    std::vector<unsigned char> bytes(frames*12);
+    for(unsigned side=0;side<2;++side){
+        const auto *track=data+side*trackSize;
+        auto *out=bytes.data()+side*frames*6;
+        std::memset(out,0x7f,frames*2);
+        std::memcpy(out,track,counts[side]*2);
+        std::memcpy(out+frames*2,track+buttonsOffset,counts[side]*4);
+    }
+    int stats[3]={};
+    BattleReplay_RankedStats(stats);
+    const auto *random = BattleReplay_DiosRandom();
+    unsigned char snapshot[BT4_DIOS_RANDOM_WORDS * 4];
+    for (unsigned i = 0; i < BT4_DIOS_RANDOM_WORDS; ++i)
+        for (unsigned byte = 0; byte < 4; ++byte) snapshot[i * 4 + byte] = random[i] >> (8 * byte);
+    return {{"id",id},{"build",BT4_CANONICAL_VERSION},{"stage",BattleReplay_RankedField(0)},
+            {"fighters",Dj::array({Dj::array({BattleReplay_RankedField(1),BattleReplay_RankedField(2)}),
+                                  Dj::array({BattleReplay_RankedField(3),BattleReplay_RankedField(4)})})},
+            {"frames",frames},{"tracks",Dj::array({counts[0],counts[1]})},{"inputs",profileBase64(bytes.data(),bytes.size())},
+            {"time",BattleReplay_RankedField(5)},{"random",profileBase64(snapshot,sizeof(snapshot))},
+            {"ping",d.replayPing},
+            {"stats",{{"hits",stats[0]},{"zCounters",stats[1]},{"longestCombo",stats[2]}}}};
+}
+
+static bool diosTubeRecording() {
+    const std::string project = Bt4Signal_Project();
+    return project.rfind("https://bt4-online-v5.", 0) == 0 ||
+           project.rfind("https://bt4-online-diostube-preview.", 0) == 0;
+}
+
+extern "C" int Port_RankedTakePerformanceCancel(void){
+    std::lock_guard<std::mutex> guard(lock);
+    const bool cancelled=d.performanceCancel;
+    d.performanceCancel=false;
+    return cancelled;
+}
+
+static void rankedPerformance(Uint64 now,unsigned tick){
+    if(rankedRound<1||d.performanceDone)return;
+    if(!d.performanceStart){
+        d.performanceStart=d.performanceWindow=now;
+        d.performanceTick=tick;
+        return;
+    }
+    if(now-d.performanceStart>45000){d.performanceDone=true;return;}
+    const Uint64 interval=now-d.performanceWindow;
+    if(interval>=2500&&now-d.performanceStart<=31000){
+        const unsigned frames=tick-d.performanceTick;
+        if(Uint64(frames)*10000 < interval*595)d.performanceLowMs+=unsigned(interval);
+        else d.performanceLowMs=0;
+        d.performanceWindow=now;
+        d.performanceTick=tick;
+    }
+    if(d.performanceLowMs<25000||d.performanceRequest||now<d.performanceNext)return;
+    const unsigned id=++serial;
+    if(rpc("ranked_performance",{{"match",text(d.descriptor,"generation")}},id))
+        d.performanceRequest=id;
+    d.performanceNext=now+2200;
+}
+
 extern "C" void Port_RankedObserve(int battleState,int bits,unsigned tick,unsigned confirmed,int resimulating,int localConcession){
     std::lock_guard<std::mutex> g(lock);
     if(!d.on||!d.ranked||resimulating||!d.descriptor.is_object())return;
@@ -593,11 +877,23 @@ extern "C" void Port_RankedObserve(int battleState,int bits,unsigned tick,unsign
         }
         return;
     }
-    if(battleState==3){if(!d.sawFight)watchFight();d.sawFight=true;d.outcomeBits=0;return;}
+    if(battleState==3){
+        int ping[2];
+        Port_NetHudLatency(ping);
+        const unsigned seat=number(d.descriptor,"self");
+        if(seat>=1&&seat<=2&&ping[seat-1]>=0&&ping[seat-1]<5000)d.replayPing=ping[seat-1];
+        if(!d.sawFight){
+            watchFight();
+            if(diosTubeRecording())beginClip();
+        }
+        rankedPerformance(now,tick);
+        d.sawFight=true;d.outcomeBits=0;return;
+    }
     if(!d.sawFight||battleState<4||battleState>6||!(bits&15)){d.outcomeBits=0;return;}
     bits=bits&8?8:bits&7;
     if(d.outcomeBits!=bits){d.outcomeBits=bits;d.outcomeTick=tick;return;}
     if(bits==8){
+        clipEpoch=0;
         if(localConcession>=0&&confirmed>=d.outcomeTick+2)watchFinish(localConcession!=0,true,localConcession==0);
         return;
     }
@@ -609,6 +905,21 @@ extern "C" void Port_RankedObserve(int battleState,int bits,unsigned tick,unsign
              d.content.c_str(),text(d.profile,"ruleset").c_str(),winner);
     UpdSha256_Hex(canonical,strlen(canonical),digest);
     d.report={{"match",text(d.descriptor,"generation")},{"outcome",winner},{"digest",digest}};
+    int skill[2][3] = {};
+    BattleReplay_RankedSkill(skill);
+    d.report["skill"] = Dj::array({Dj::array({skill[0][0],skill[0][1],skill[0][2]}),
+                                   Dj::array({skill[1][0],skill[1][1],skill[1][2]})});
+    if(winner<2 && diosTubeRecording() && diosUploads.size()<4){
+        auto replay=rankedReplayRecord(text(d.descriptor,"generation"));
+        if(!replay.is_null()){
+            auto gif=finishClip();
+            Dj clip;
+            if(!gif.empty())clip={{"id",text(d.descriptor,"generation")},{"gif",profileBase64(gif.data(),gif.size())}};
+            diosUploads.push_back({Bt4Signal_Project(),std::move(replay),std::move(clip),0,now+2000,now+120000});
+            ensureMatchWatcher();
+        }
+    }
+    clipEpoch=0;
     if(d.characters.is_object())d.report.update(d.characters);
     d.reportState=1;d.reportSerial=++serial;d.reportAt=now+3000;
     watchFinish(false);
@@ -646,13 +957,186 @@ extern "C" int Port_OnlinePresence(int active){
 
 namespace {
 std::mutex rankedLock;
+Bt4DiosCatalog diosCatalog={};
+unsigned diosRequest=0,diosLikeRequest=0;
+Uint64 diosDeadline=0,diosNext=0,diosLikeDeadline=0;
+unsigned diosFetchRequest=0;
+Uint64 diosFetchDeadline=0;
+int diosFetchState=0;
+std::string diosFetchId;
+std::mutex diosPreviewLock;
+struct DiosPreview {
+    std::vector<uint16_t> frames;
+    std::vector<unsigned> ends;
+    std::string id;
+    unsigned request=0,version=0;
+    Uint64 retry=0,deadline=0,start=0;
+    bool failed=false;
+};
+std::array<DiosPreview,BT4_DIOS_LIMIT> diosPreviews;
+unsigned diosPreviewVersion=0;
+
+void decodeDiosClip(DiosPreview &preview,const Dj &body,Uint64 now){
+    if(text(body,"id")!=preview.id)return;
+    const auto base64=text(body,"gif");
+    if(base64.empty()||base64.size()>BT4_DIOS_GIF_WIRE||base64.size()%4)return;
+    std::vector<unsigned char> gif;
+    gif.reserve(base64.size()/4*3);
+    unsigned bits=0,used=0;
+    for(unsigned char c:base64){
+        if(c=='=')break;
+        int value=c>='A'&&c<='Z'?c-'A':c>='a'&&c<='z'?c-'a'+26:c>='0'&&c<='9'?c-'0'+52:c=='+'?62:c=='/'?63:-1;
+        if(value<0)return;
+        bits=(bits<<6)|(unsigned)value;used+=6;
+        if(used>=8){used-=8;gif.push_back((unsigned char)(bits>>used));}
+    }
+    if(!validClip(gif))return;
+    int w,h,count,channels,*delays=nullptr;
+    unsigned char *rgba=stbi_load_gif_from_memory(gif.data(),(int)gif.size(),&delays,&w,&h,&count,&channels,4);
+    if(rgba&&delays&&count>0&&count<=BT4_DIOS_GIF_FRAMES){
+        // Early staging GIFs sampled the entire padded render target.
+        // Recognize that fixed black border across multiple real frames.
+        unsigned cropped=0,samples=0;
+        for(int frame=3;w==128&&frame<count;frame+=8){
+            unsigned content=0,padding=0;
+            const auto *image=rgba+(size_t)frame*w*h*4;
+            for(int y=0;y<h;y+=3)for(int x=0;x<w;x+=3){
+                const auto *p=image+(y*w+x)*4;
+                if(!(p[0]|p[1]|p[2]))continue;
+                if(x<60&&y<28)++content;
+                if(x>=68||y>=36)++padding;
+            }
+            if(content>30){++samples;if(padding==0)++cropped;}
+        }
+        const bool padded=samples>=3&&cropped*4>=samples*3;
+        const int sourceW=padded?64:w,sourceH=padded?32:h;
+        std::vector<uint16_t> frames((size_t)count*clipPixels);
+        std::vector<unsigned> ends;
+        unsigned elapsed=0;
+        for(size_t i=0;i<frames.size();++i){
+            const unsigned row=(i/BT4_DIOS_GIF_W)%BT4_DIOS_GIF_H,col=i%BT4_DIOS_GIF_W;
+            const unsigned x=col*(sourceW-1)*256/(BT4_DIOS_GIF_W-1),y=row*(sourceH-1)*256/(BT4_DIOS_GIF_H-1);
+            const auto *top=rgba+4*(i/clipPixels*(size_t)w*h+(y>>8)*w);
+            const auto *bottom=top+4*((y>>8)+1<(unsigned)sourceH?w:0);
+            const unsigned left=(x>>8)*4,right=left+((x>>8)+1<(unsigned)sourceW?4:0),dx=x&255,dy=y&255;
+            const unsigned scan=row%2?242:255;
+            unsigned pixel=0x80000000u;
+            for(unsigned c=0;c<3;++c){
+                const unsigned a=top[left+c]*(256-dx)+top[right+c]*dx;
+                const unsigned b=bottom[left+c]*(256-dx)+bottom[right+c]*dx;
+                pixel|=(((a*(256-dy)+b*dy)>>16)*scan/255)<<(c*8);
+            }
+            frames[i]=(uint16_t)(((pixel&0xf8u)<<8)|((pixel&0xfc00u)>>5)|((pixel&0xf80000u)>>19));
+        }
+        for(int i=0;i<count;++i){elapsed+=(unsigned)std::clamp(delays[i],30,200);ends.push_back(elapsed);}
+        std::lock_guard<std::mutex> guard(diosPreviewLock);
+        preview.frames.swap(frames);preview.ends.swap(ends);preview.start=now;preview.version=++diosPreviewVersion;
+        if(getenv("BT4_RENDER_TEST"))fprintf(stderr,"Dios Tube GIF: %d frames, %u ms\n",count,elapsed);
+        if(padded&&getenv("BT4_RENDER_TEST"))fprintf(stderr,"Dios Tube GIF: padded capture corrected\n");
+    }
+    stbi_image_free(rgba);stbi_image_free(delays);
+}
+Bt4DiosReplay diosReplay={};
+
+bool decodeDiosInput(const std::string &input, unsigned char *out, size_t size) {
+    if (size % 3 || input.size() != size / 3 * 4) return false;
+    for(size_t at=0;at<input.size();at+=4){
+        unsigned bits=0;
+        for(unsigned k=0;k<4;++k){
+            const char c=input[at+k];
+            const int value=c>='A'&&c<='Z'?c-'A':c>='a'&&c<='z'?c-'a'+26:
+                c>='0'&&c<='9'?c-'0'+52:c=='+'?62:c=='/'?63:-1;
+            if(value<0)return false;
+            bits=(bits<<6)|unsigned(value);
+        }
+        *out++=(unsigned char)(bits>>16);
+        *out++=(unsigned char)(bits>>8);
+        *out++=(unsigned char)bits;
+    }
+    return true;
+}
+
+bool decodeDiosReplay(const Dj &body) {
+    if(text(body,"build")!=BT4_CANONICAL_VERSION||text(body,"id")!=diosFetchId)return false;
+    auto stage=body.find("stage"),fighters=body.find("fighters"),frames=body.find("frames");
+    if(stage==body.end()||!stage->is_number_unsigned()||stage->get<double>()>34||
+       frames==body.end()||!frames->is_number_unsigned()||frames->get<double>()<30||
+       frames->get<double>()>BT4_DIOS_MAX_FRAMES||fighters==body.end()||
+       !fighters->is_array()||fighters->size()!=2)return false;
+    for(unsigned side=0;side<2;++side){
+        const auto &pair=(*fighters)[side];
+        if(!pair.is_array()||pair.size()!=2||!pair[0].is_number_unsigned()||
+           !pair[1].is_number_unsigned()||pair[0].get<double>()>=250||pair[1].get<double>()>31)return false;
+        for(unsigned item=0;item<2;++item)diosReplay.fighters[side][item]=pair[item].get<int>();
+    }
+    diosReplay.stage=stage->get<int>();diosReplay.frames=frames->get<int>();
+    diosReplay.hud={};
+    diosReplay.hud.ping[0]=diosReplay.hud.ping[1]=-1;
+    for(int row=0;row<diosCatalog.count;++row){
+        const auto &entry=diosCatalog.entries[row];
+        if(diosFetchId!=entry.id)continue;
+        for(int side=0;side<2;++side)
+            SDL_strlcpy(diosReplay.hud.names[side],entry.players[side],sizeof(diosReplay.hud.names[side]));
+        break;
+    }
+    const auto pings=body.find("pings");
+    if(pings!=body.end()&&pings->is_array()&&pings->size()==2)
+        for(int side=0;side<2;++side){
+            const auto &ping=(*pings)[side];
+            if(ping.is_number_unsigned()&&ping.get<double>()<5000)diosReplay.hud.ping[side]=ping.get<int>();
+        }
+    const auto tracks=body.find("tracks");
+    for (unsigned side=0;side<2;++side) {
+        diosReplay.trackFrames[side]=diosReplay.frames;
+        if(tracks==body.end())continue;
+        if(!tracks->is_array()||tracks->size()!=2||!(*tracks)[side].is_number_unsigned()||
+           (*tracks)[side].get<double>()<30||(*tracks)[side].get<double>()>diosReplay.frames)return false;
+        diosReplay.trackFrames[side]=(*tracks)[side].get<int>();
+    }
+    diosReplay.time=4;
+    diosReplay.hasRandom=0;
+    if(body.contains("random")) {
+        const auto time=body.find("time");
+        const auto random=text(body,"random");
+        unsigned char snapshot[BT4_DIOS_RANDOM_WORDS * 4];
+        if(time==body.end() || !time->is_number_unsigned() || time->get<double>()>7 ||
+           !decodeDiosInput(random,snapshot,sizeof(snapshot)))return false;
+        for (unsigned i=0;i<BT4_DIOS_RANDOM_WORDS;++i) {
+            diosReplay.random[i]=0;
+            for (unsigned byte=0;byte<4;++byte)diosReplay.random[i]|=(unsigned)snapshot[i*4+byte]<<(8*byte);
+        }
+        if(diosReplay.random[BT4_DIOS_RANDOM_WORDS-3]>625)return false;
+        diosReplay.time=time->get<int>();
+        diosReplay.hasRandom=1;
+    }
+    return decodeDiosInput(text(body,"inputs"),diosReplay.inputs,size_t(diosReplay.frames)*12);
+}
 Bt4RankedView rankedView={};
 std::array<Bt4RankedEntry,100> rankedEntries={};int rankedTotal=0;
+int rankedTopFighter=-1;
+bool rankedMasteryAvailable=false;
+bool rankedMasteryRatingsReady=false;
+std::array<int,250> rankedMasteryRatings;
 unsigned rankedStatusRequest=0,rankedTopRequest=0,nicknameRequest=0,rankedSerial=800000;
 Uint64 nextRankedStatus=0,nextRankedTop=0,rankedStatusDeadline=0,rankedTopDeadline=0,nicknameDeadline=0;
 Uint64 nextNicknameCheck=0;
 int nicknameState=BT4_NICKNAME_LOADING;
-std::string nickname,profileProject;
+std::string nickname,profileProject,banReason;
+unsigned profileAccountGeneration=0;
+unsigned cardRequest=0;
+Uint64 cardDeadline=0;
+int cardState=0;
+bool cardAvailable=false;
+std::string cardError;
+Bt4ProfileCard ownCard={};
+unsigned checkoutRequest=0;
+Uint64 checkoutDeadline=0;
+int checkoutState=0;
+std::string checkoutUrl;
+struct MediaRequest {std::string id; unsigned request=0; Uint64 until=0; Dj body;};
+std::deque<MediaRequest> profileMedia;
+std::mutex profileDraftLock;
+ProfileImageSource profileDraft;
 constexpr Uint64 ProfileTimeout=45000,TopInterval=600000;
 void rankedPage(){
     rankedView.pages=std::max(1,(rankedTotal+4)/5);
@@ -666,10 +1150,17 @@ unsigned directoryRequest=0;
 Uint64 directoryDeadline=0,nextDirectory=0;
 void profileRoute(){
     const char *project=Bt4Signal_Project();
-    if(profileProject==project)return;
+    const auto account=Bt4Signal_AccountGeneration();
+    if(profileProject==project&&profileAccountGeneration==account)return;
     profileProject=project;
+    profileAccountGeneration=account;
+    diosRequest=diosLikeRequest=0;
+    diosCatalog={};diosNext=0;
+    diosFetchRequest=0;diosFetchState=0;diosFetchId.clear();
     rankedStatusRequest=rankedTopRequest=nicknameRequest=directoryRequest=0;
     directory={};nextDirectory=0;
+    cardRequest=0;cardState=0;cardAvailable=false;cardError.clear();ownCard={};profileMedia.clear();
+    checkoutRequest=0;checkoutState=0;checkoutUrl.clear();
     nextRankedStatus=nextRankedTop=0;
     rankedView.state=0;rankedView.rating=rankedView.wins=rankedView.losses=0;
     rankedView.streakScoring=rankedView.streakWins=rankedView.streakPoints=0;
@@ -678,7 +1169,7 @@ void profileRoute(){
     rankedView.nextReset[0]=0;
     rankedRocksAvailable=false;
     rankedView.season[0]=0;
-    nicknameState=BT4_NICKNAME_LOADING;nickname.clear();
+    nicknameState=BT4_NICKNAME_LOADING;nickname.clear();banReason.clear();rankedView.rankedV2=0;
     nextNicknameCheck=0;
 }
 unsigned profileRequest(const char *op,const char *args){
@@ -686,12 +1177,53 @@ unsigned profileRequest(const char *op,const char *args){
     return Bt4Signal_Command(4,id,op,args)?id:0;
 }
 void profilePump(Uint64 now){
-    char buffer[24577];
-    while(Bt4Signal_Read(4,buffer,sizeof(buffer))>0){
-        Dj event=Dj::parse(buffer,nullptr,false);unsigned id=number(event,"serial");
+    static std::vector<char> buffer(BT4_DIOS_GIF_WIRE+513);
+    while(int read=Bt4Signal_Read(4,buffer.data(),buffer.size())){
+        if(read<0)continue;
+        Dj event=Dj::parse(buffer.data(),nullptr,false);unsigned id=number(event,"serial");
         auto project=text(event,"project");
         if(!id||(!project.empty()&&project!=profileProject))continue;
         auto body=event.find("body");if(body==event.end()||!body->is_object())continue;
+        if(id==diosFetchRequest){
+            diosFetchRequest=0;
+            diosFetchState=decodeDiosReplay(*body)?2:-1;
+            continue;
+        }
+        auto preview=std::find_if(diosPreviews.begin(),diosPreviews.end(),[&](const DiosPreview &item){return item.request==id;});
+        if(preview!=diosPreviews.end()){
+            preview->request=0;
+            preview->retry=now+15000;
+            decodeDiosClip(*preview,*body,now);
+            preview->failed=preview->ends.empty();
+            continue;
+        }
+        if(id==diosLikeRequest){
+            diosLikeRequest=0;
+            diosNext=0;
+            continue;
+        }
+        if(id==diosRequest){
+            diosRequest=0;
+            diosCatalog={};
+            const auto rows=body->find("replays");
+            diosCatalog.state=rows!=body->end()&&rows->is_array()?1:-1;
+            if(diosCatalog.state==1)for(const auto &row:*rows){
+                if(!row.is_object()||diosCatalog.count>=BT4_DIOS_LIMIT)continue;
+                const std::string key=text(row,"id");
+                if(key.empty()||key.size()>=sizeof(Bt4DiosEntry::id))continue;
+                auto &entry=diosCatalog.entries[diosCatalog.count++];
+                snprintf(entry.id,sizeof(entry.id),"%s",key.c_str());
+                const std::string players[]={text(row,"player_a"),text(row,"player_b")};
+                for(unsigned side=0;side<2;++side)
+                    if(players[side].size()<sizeof(entry.players[side]))
+                        snprintf(entry.players[side],sizeof(entry.players[side]),"%s",players[side].c_str());
+                entry.likes=int(std::min(number(row,"likes"),1000000u));
+                entry.views=int(std::min(number(row,"views"),1000000u));
+                entry.liked=number(row,"liked")==1;
+                entry.hasPreview=number(row,"has_preview")==1;
+            }
+            continue;
+        }
         if(id==directoryRequest){
             directoryRequest=0;
             directory={};
@@ -709,12 +1241,43 @@ void profilePump(Uint64 now){
             }
             continue;
         }
+        if(id==checkoutRequest){
+            checkoutRequest=0;
+            const auto url=text(*body,"url");
+            const std::string kofi=std::string(Bt4Signal_Project())+"/v5/profile/kofi/BT4-";
+            const bool kofiUrl=kofi.compare(0,8,"https://")==0 && url.size()==kofi.size()+24 &&
+                url.compare(0,kofi.size(),kofi)==0 && url.find_first_not_of("0123456789ABCDEF",kofi.size())==std::string::npos;
+            if((url.compare(0,28,"https://checkout.stripe.com/")==0&&url.size()<2048)||kofiUrl){
+                checkoutUrl=url;checkoutState=2;
+            }else checkoutState=-1;
+            continue;
+        }
+        auto media=std::find_if(profileMedia.begin(),profileMedia.end(),[&](const MediaRequest &entry){return entry.request==id;});
+        if(media!=profileMedia.end()){
+            media->request=0;
+            if(text(*body,"id")==media->id)media->body=std::move(*body);
+            continue;
+        }
+        if(id==cardRequest){
+            cardRequest=0;
+            const auto premium=body->find("premium");
+            if(premium!=body->end()&&premium->is_boolean()){
+                ownCard=profileCard(*body);cardAvailable=true;cardError.clear();cardState=BT4_CARD_READY;
+            }else{
+                cardError=text(*body,"error");
+                cardState=cardAvailable?BT4_CARD_SAVE_FAILED:BT4_CARD_FAILED;
+            }
+            continue;
+        }
         if(id==nicknameRequest){
             nicknameRequest=0;
             auto state=text(*body,"state"),error=text(*body,"error");
             if(state=="ready"){
                 nickname=text(*body,"name");
                 nicknameState=!nickname.empty()&&nickname.size()<=19?BT4_NICKNAME_READY:BT4_NICKNAME_UNAVAILABLE;
+            }else if(state=="banned"||error=="ACCOUNT_BANNED"){
+                banReason=text(*body,"reason");
+                nicknameState=BT4_NICKNAME_BANNED;
             }else if(state=="required")nicknameState=BT4_NICKNAME_REQUIRED;
             else if(state=="optional")nicknameState=BT4_NICKNAME_OPTIONAL;
             else if(state=="disabled"||(error=="BAD_REQUEST"&&nicknameState==BT4_NICKNAME_LOADING))nicknameState=BT4_NICKNAME_DISABLED;
@@ -737,7 +1300,18 @@ void profilePump(Uint64 now){
             rankedView.rating=(int)std::min(100000u,number(*body,"rating"));
             rankedView.wins=(int)std::min(100000u,number(*body,"wins"));
             rankedView.losses=(int)std::min(100000u,number(*body,"losses"));
-            rankedView.streakScoring=text(*body,"scoring")=="streak";
+            rankedView.rankedV2=text(*body,"scoring")=="ranked_v2";
+            rankedMasteryAvailable=jsonFlag(*body,"mastery");
+            auto mastery=body->find("fighter_mastery");
+            rankedMasteryRatingsReady=mastery!=body->end() && mastery->is_object();
+            if(rankedMasteryRatingsReady){
+                for(unsigned fighter=0;fighter<rankedMasteryRatings.size();++fighter){
+                    const auto value=mastery->find(std::to_string(fighter));
+                    rankedMasteryRatings[fighter]=value!=mastery->end() && value->is_number_integer()
+                        ? std::clamp(value->get<int>(),0,100000) : 1000;
+                }
+            }
+            rankedView.streakScoring=rankedView.rankedV2||text(*body,"scoring")=="streak";
             rankedView.streakWins=(int)std::min(100000u,number(*body,"streak_wins"));
             rankedView.streakPoints=(int)std::min(100000u,number(*body,"streak_points"));
             rankedView.forfeitPenalty=(int)std::min(100u,number(*body,"forfeit_penalty"));
@@ -752,7 +1326,8 @@ void profilePump(Uint64 now){
             const std::string season=text(*body,"season");
             if(!season.empty()&&rankedView.season[0]&&season!=rankedView.season){nextRankedStatus=nextRankedTop=0;continue;}
             auto entries=body->find("entries");
-            if(entries==body->end()||!entries->is_array()){
+            if(entries==body->end()||!entries->is_array()||
+               (rankedTopFighter>=0&&(!body->contains("fighter")||number(*body,"fighter")!=(unsigned)rankedTopFighter))){
                 if(rankedView.topState==0)rankedView.topState=-1;
                 nextRankedTop=now+15000;
                 continue;
@@ -771,6 +1346,9 @@ void profilePump(Uint64 now){
             rankedPage();
         }
     }
+    if(diosRequest&&now>=diosDeadline){diosRequest=0;diosCatalog.state=-1;}
+    if(diosLikeRequest&&now>=diosLikeDeadline){diosLikeRequest=0;diosNext=0;}
+    if(diosFetchRequest&&now>=diosFetchDeadline){diosFetchRequest=0;diosFetchState=-1;}
     if(directoryRequest&&now>=directoryDeadline){directoryRequest=0;directory={};directory.state=-1;}
     if(rankedStatusRequest&&now>=rankedStatusDeadline){rankedStatusRequest=0;rankedView.state=-1;}
     if(rankedTopRequest&&now>=rankedTopDeadline){
@@ -778,7 +1356,279 @@ void profilePump(Uint64 now){
         if(rankedView.topState==0)rankedView.topState=-1;
     }
     if(nicknameRequest&&now>=nicknameDeadline){nicknameRequest=0;nicknameState=BT4_NICKNAME_UNAVAILABLE;nextNicknameCheck=now+15000;}
+    if(cardRequest&&now>=cardDeadline){
+        cardRequest=0;cardError="TIMEOUT";cardState=cardAvailable?BT4_CARD_SAVE_FAILED:BT4_CARD_FAILED;
+    }
+    if(checkoutRequest&&now>=checkoutDeadline){checkoutRequest=0;checkoutState=-1;}
 }
+extern "C" void Port_DiosTubeCatalog(Bt4DiosCatalog *result,int refresh){
+    std::lock_guard<std::mutex> guard(rankedLock);
+    const Uint64 now=SDL_GetTicks();
+    profileRoute();profilePump(now);
+    if(!diosRequest&&(refresh||now>=diosNext)){
+        diosRequest=profileRequest("dios_tube_list",Dj{{"build",BT4_CANONICAL_VERSION}}.dump().c_str());
+        diosDeadline=now+12000;diosNext=now+15000;
+        if(!diosRequest)diosCatalog.state=-1;
+    }
+    *result=diosCatalog;
+}
+extern "C" int Port_DiosPreviewSlot(unsigned slot,const char *id){
+    if(slot>=diosPreviews.size())return 0;
+    std::lock_guard<std::mutex> rankedGuard(rankedLock);
+    std::lock_guard<std::mutex> guard(diosPreviewLock);
+    const Uint64 now=SDL_GetTicks();
+    auto &preview=diosPreviews[slot];
+    if(preview.id!=(id?id:"")){
+        preview=DiosPreview{};
+        if(id)preview.id=id;
+    }
+    if(preview.request&&now>=preview.deadline){preview.request=0;preview.retry=now+5000;preview.failed=true;}
+    if(!preview.id.empty()&&preview.ends.empty()&&now>=preview.retry&&
+       std::none_of(diosPreviews.begin(),diosPreviews.end(),[](const DiosPreview &item){return item.request!=0;})){
+        preview.request=profileRequest("dios_tube_preview_get",Dj{{"id",preview.id},{"build",BT4_CANONICAL_VERSION}}.dump().c_str());
+        preview.deadline=now+20000;preview.retry=now+5000;
+    }
+    return !preview.ends.empty()?1:preview.failed?-1:0;
+}
+extern "C" int Port_DiosPreviewPixels(unsigned slot,unsigned *generation,unsigned *frame,unsigned *pixels){
+    if(slot>=diosPreviews.size())return 0;
+    std::lock_guard<std::mutex> guard(diosPreviewLock);
+    const auto &preview=diosPreviews[slot];
+    if(preview.ends.empty())return 0;
+    const unsigned elapsed=(unsigned)((SDL_GetTicks()-preview.start)%preview.ends.back());
+    const unsigned index=(unsigned)(std::upper_bound(preview.ends.begin(),preview.ends.end(),elapsed)-preview.ends.begin());
+    if(*generation==preview.version&&*frame==index)return 0;
+    if(getenv("BT4_RENDER_TEST")&&getenv("BT4_DIOS_ALL_GIFS")&&*generation==preview.version&&index<*frame)
+        fprintf(stderr,"Dios Tube GIF: TV %u looped\n",slot);
+    *generation=preview.version;*frame=index;
+    const auto *source=preview.frames.data()+index*clipPixels;
+    for(unsigned i=0;i<clipPixels;++i){
+        const unsigned packed=source[i],r=packed>>11,g=(packed>>5)&63,b=packed&31;
+        const unsigned red=(r<<3)|(r>>2),green=(g<<2)|(g>>4),blue=(b<<3)|(b>>2);
+        pixels[i]=0x80000000u|red|(green<<8)|(blue<<16);
+    }
+    return 1;
+}
+extern "C" void Port_DiosTubeLike(const char *id,int liked){
+    std::lock_guard<std::mutex> guard(rankedLock);
+    profileRoute();profilePump(SDL_GetTicks());
+    if(diosLikeRequest||!*id)return;
+    diosLikeRequest=profileRequest("dios_tube_like",Dj{{"id",id},{"liked",liked!=0},{"build",BT4_CANONICAL_VERSION}}.dump().c_str());
+    diosLikeDeadline=SDL_GetTicks()+12000;
+}
+extern "C" void Port_DiosTubeFetch(const char *id){
+    std::lock_guard<std::mutex> guard(rankedLock);
+    profileRoute();profilePump(SDL_GetTicks());
+    if(diosFetchRequest||!*id)return;
+    diosFetchId=id;
+    diosFetchRequest=profileRequest("dios_tube_fetch",Dj{{"id",id},{"build",BT4_CANONICAL_VERSION}}.dump().c_str());
+    diosFetchDeadline=SDL_GetTicks()+12000;
+    diosFetchState=diosFetchRequest?1:-1;
+}
+extern "C" int Port_DiosTubeTake(Bt4DiosReplay *result){
+    std::lock_guard<std::mutex> guard(rankedLock);
+    profileRoute();profilePump(SDL_GetTicks());
+    const int state=diosFetchState;
+    if(state==2&&result)*result=diosReplay;
+    if(state<0||(state==2&&result))diosFetchState=0;
+    return state;
+}
+extern "C" void Port_DiosTubeCancel(void){
+    std::lock_guard<std::mutex> guard(rankedLock);
+    diosFetchRequest=0;diosFetchState=0;diosFetchId.clear();
+}
+extern "C" void Port_DiosTubeViewed(void){
+    std::lock_guard<std::mutex> guard(rankedLock);
+    if(!diosFetchId.empty())profileRequest("dios_tube_view",Dj{{"id",diosFetchId},{"build",BT4_CANONICAL_VERSION}}.dump().c_str());
+    diosFetchId.clear();diosNext=0;
+}
+}
+extern "C" int Port_ProfileCheckout(int action,char *url,unsigned capacity){
+    std::lock_guard<std::mutex> guard(rankedLock);
+    profileRoute();profilePump(SDL_GetTicks());
+    if(action<0){checkoutRequest=0;checkoutState=0;checkoutUrl.clear();}
+    if(action>0&&!checkoutRequest){
+        checkoutRequest=profileRequest("profile_checkout","{}");
+        checkoutDeadline=SDL_GetTicks()+15000;checkoutState=checkoutRequest?1:-1;
+    }
+    const int state=checkoutState;
+    if(state==2&&url&&capacity){
+        SDL_strlcpy(url,checkoutUrl.c_str(),capacity);checkoutUrl.clear();checkoutState=0;
+    }
+    return state;
+}
+extern "C" int Port_ProfileCardView(Bt4ProfileCard *out){
+    std::lock_guard<std::mutex> guard(rankedLock);
+    profileRoute();profilePump(SDL_GetTicks());*out=ownCard;return cardState;
+}
+extern "C" int Port_ProfileCardError(char *out,int capacity){
+    std::lock_guard<std::mutex> guard(rankedLock);
+    if(capacity<=0)return 0;
+    SDL_strlcpy(out,cardError.c_str(),size_t(capacity));
+    return !cardError.empty();
+}
+extern "C" void Port_ProfileCardRequest(const Bt4ProfileCard *card){
+    std::lock_guard<std::mutex> guard(rankedLock);
+    profileRoute();
+    if(cardRequest)return;
+    Dj args=Dj::object();
+    if(card){
+        args["card"]={{"name_color",card->nameColor},{"background",card->background},{"decoration",card->decoration}};
+        if(card->hasNameRgb)args["card"]["name_rgb"]=card->nameRgb;
+        if(card->hasBannerRgb)args["card"]["banner_rgb"]=card->bannerRgb;
+        if(card->countryChanged)args["card"]["country"]=card->country;
+    }
+    cardRequest=profileRequest(card?"profile_card_save":"profile_card_get",args.dump().c_str());
+    cardDeadline=SDL_GetTicks()+20000;
+    cardError=cardRequest?"":"SIGNALING_UNAVAILABLE";
+    cardState=cardRequest?(cardAvailable?BT4_CARD_SAVING:BT4_CARD_LOADING):
+        (cardAvailable?BT4_CARD_SAVE_FAILED:BT4_CARD_FAILED);
+}
+static int profileMediaSubmit(const Dj &args){
+    if(args.is_null()||args.empty())return 0;
+    std::lock_guard<std::mutex> guard(rankedLock);
+    profileRoute();
+    if(cardRequest)return 0;
+    cardRequest=profileRequest("profile_media_save",args.dump().c_str());
+    cardDeadline=SDL_GetTicks()+20000;
+    cardError=cardRequest?"":"SIGNALING_UNAVAILABLE";
+    cardState=cardRequest?(cardAvailable?BT4_CARD_SAVING:BT4_CARD_LOADING):
+        (cardAvailable?BT4_CARD_SAVE_FAILED:BT4_CARD_FAILED);
+    return cardRequest!=0;
+}
+extern "C" int Port_ProfileMediaSave(const char *kind,const char *path){
+    return profileMediaSubmit(path?profileImage(path,kind):Dj{{"kind",kind},{"remove",true}});
+}
+extern "C" int Port_ProfileDraftFile(const char *kind,const char *path){
+    int error=-1;
+    auto image=loadProfileImage(path,kind,&error);
+    if(image.pixels.empty())return error;
+    std::lock_guard<std::mutex> guard(profileDraftLock);
+    profileDraft=std::move(image);
+    return 1;
+}
+extern "C" int Port_ProfileDraftRoster(int character){
+    ProfileImageSource image;
+    image.kind="avatar";image.width=256;image.height=512;image.delays={200};
+    image.pixels.resize(256*512*4);
+    if(!Port_ProfileRosterPortrait(character,image.pixels.data()))return 0;
+    std::lock_guard<std::mutex> guard(profileDraftLock);
+    profileDraft=std::move(image);
+    return 1;
+}
+extern "C" int Port_ProfileDraftPreview(float x,float y,float zoom,unsigned char *rgba,int *width,int *height,
+                                       int *count,int *columns,int delays[BT4_PROFILE_ANIMATION_FRAMES]){
+    std::lock_guard<std::mutex> guard(profileDraftLock);
+    if(profileDraft.pixels.empty())return 0;
+    const bool banner=profileDraft.kind=="banner"||profileDraft.kind=="banner_motion";
+    const auto frames=profileTimeline(profileDraft);
+    *count=int(frames.size());
+    *columns=std::min(*count,BT4_PROFILE_ANIMATION_COLUMNS);
+    *width=(*count>1)?128:BT4_PROFILE_AVATAR_MAX;
+    *height=banner?*width/4:*width;
+    profileAtlas(profileDraft,frames,rgba,*width,*height,4,x,y,zoom);
+    for(int i=0;i<*count;++i)delays[i]=frames[i].delay;
+    return 1;
+}
+extern "C" int Port_ProfileDraftUpload(float x,float y,float zoom){
+    Dj args;
+    {
+        std::lock_guard<std::mutex> guard(profileDraftLock);
+        args=encodeProfileImage(profileDraft,x,y,zoom);
+    }
+    return profileMediaSubmit(args);
+}
+extern "C" void Port_ProfileDraftReset(){
+    std::lock_guard<std::mutex> guard(profileDraftLock);
+    profileDraft={};
+}
+extern "C" int Port_ProfileMediaRead(const char *id,unsigned char **output,int *width,int *height,int *count,
+                                    int *columns,int delays[BT4_PROFILE_ANIMATION_FRAMES]){
+    if(!id||!*id)return 0;
+    if(getenv("BT4_RENDER_TEST")&&(!strcmp(id,"preview-local")||!strcmp(id,"preview-rival"))){
+        const char *path=getenv(!strcmp(id,"preview-local")?"BT4_RANKED_PREVIEW_LOCAL":"BT4_RANKED_PREVIEW_RIVAL");
+        if(!path)return 0;
+        const Dj body=profileImage(path,"avatar");
+        if(body.is_null())return 0;
+        *count=1;*columns=1;delays[0]=100;
+        auto *pixels=(unsigned char *)malloc(BT4_PROFILE_AVATAR_MAX*BT4_PROFILE_AVATAR_MAX*4);
+        if(!pixels)return 0;
+        if(body.contains("detail")&&profileDecodeAvatar(body["detail"].get_ref<const std::string &>(),pixels,width,height)){
+            *output=pixels;return 1;
+        }
+        profileImageDimensions("avatar",*width,*height);
+        if(profilePixels(body["frames"][0].get_ref<const std::string &>(),pixels,size_t(*width)*(*height)*4)){
+            *output=pixels;return 1;
+        }
+        free(pixels);return 0;
+    }
+    std::lock_guard<std::mutex> guard(rankedLock);
+    const Uint64 now=SDL_GetTicks();
+    profileRoute();profilePump(now);
+    auto entry=std::find_if(profileMedia.begin(),profileMedia.end(),[&](const MediaRequest &media){return media.id==id;});
+    if(entry==profileMedia.end()){
+        if(profileMedia.size()>=48)profileMedia.pop_front();
+        profileMedia.push_back({id,0,0,{}});
+        entry=std::prev(profileMedia.end());
+    }
+    if(now>=entry->until&&entry->body.is_null()){
+        entry->request=profileRequest("profile_media_get",Dj{{"id",id},{"hd",true},{"detail",2},{"animation",2}}.dump().c_str());
+        entry->until=now+15000;
+    }
+    if(entry->body.is_null())return 0;
+    const auto &body=entry->body;
+    const std::string kind=text(body,"kind");
+    const auto animation=body.find("animation");
+    if(animation!=body.end()&&animation->is_object()&&(kind=="motion"||kind=="banner_motion")){
+        const auto timing=animation->find("delays"),atlas=animation->find("atlas");
+        const unsigned w=number(*animation,"width"),h=number(*animation,"height");
+        const unsigned res=kind=="motion"?w:w/2;
+        if((res==96||res==128||res==160||res==192||res==224||res==BT4_PROFILE_ANIMATION_SIDE)&&
+           w==(kind=="motion"?res:res*2)&&h==(kind=="motion"?w:w/4)&&
+           timing!=animation->end()&&timing->is_array()&&timing->size()>=2&&timing->size()<=BT4_PROFILE_ANIMATION_FRAMES&&
+           atlas!=animation->end()&&atlas->is_string()){
+            const int n=int(timing->size()), cols=std::min(n,BT4_PROFILE_ANIMATION_COLUMNS);
+            const int rows=(n+cols-1)/cols;
+            int atlasW,atlasH;
+            auto *pixels=(unsigned char *)malloc(size_t(w)*h*cols*rows*4);
+            if(pixels&&std::all_of(timing->begin(),timing->end(),[](const Dj &delay){
+                   return delay.is_number_unsigned()&&delay.get<uint64_t>()>=20&&delay.get<uint64_t>()<=240000;
+               })&&profileDecodeImage(atlas->get_ref<const std::string &>(),pixels,&atlasW,&atlasH,BT4_PROFILE_ANIMATION_JPEG_CAP,w*cols,h*rows)){
+                for(int i=0;i<n;++i)delays[i]=(*timing)[i].get<int>();
+                entry->body=nullptr;entry->until=0;
+                *output=pixels;
+                *width=w;*height=h;*count=n;*columns=cols;return 1;
+            }
+            free(pixels);
+        }
+    }
+    const auto detail=body.find("detail");
+    if(kind=="avatar"&&detail!=body.end()&&detail->is_string()){
+        auto *pixels=(unsigned char *)malloc(BT4_PROFILE_AVATAR_MAX*BT4_PROFILE_AVATAR_MAX*4);
+        if(pixels&&profileDecodeAvatar(detail->get_ref<const std::string &>(),pixels,width,height)){
+            *output=pixels;*count=1;*columns=1;delays[0]=100;
+            return 1;
+        }
+        free(pixels);
+    }
+    int w,h;
+    profileImageDimensions(kind,w,h);
+    const auto frames=body.find("frames"),timing=body.find("delays");
+    if(frames==body.end()||!frames->is_array()||frames->empty()||frames->size()>((kind=="motion"||kind=="banner_motion")?6u:1u)||
+       timing==body.end()||!timing->is_array()||timing->size()!=frames->size())return 0;
+    if(kind=="avatar"&&(*frames)[0].is_string()&&(*frames)[0].get_ref<const std::string &>().size()==2732)
+        w=h=32;
+    const size_t frameBytes=size_t(w)*h*4;
+    auto *pixels=(unsigned char *)malloc(frameBytes*frames->size());
+    if(!pixels)return 0;
+    for(size_t i=0;i<frames->size();++i){
+        if(!(*frames)[i].is_string()||!(*timing)[i].is_number_unsigned()||
+            !profilePixels((*frames)[i].get<std::string>(),pixels+i*frameBytes,frameBytes)){
+            free(pixels);return 0;
+        }
+        delays[i]=int(std::clamp((*timing)[i].get<unsigned>(),100u,1000u));
+    }
+    *output=pixels;*width=w;*height=h;*count=int(frames->size());*columns=1;return 1;
 }
 extern "C" void Bt4Discovery_Directory(int protocol,uint64_t content,uint64_t tagContent,Bt4PublicDirectory *out){
     std::lock_guard<std::mutex> guard(rankedLock);
@@ -802,6 +1652,22 @@ extern "C" void Port_RankedPage(int direction){
     else rankedView.page=0;
     rankedPage();
 }
+extern "C" int Port_RankedMasteryAvailable(void){
+    std::lock_guard<std::mutex> guard(rankedLock);
+    return rankedMasteryAvailable;
+}
+extern "C" int Port_RankedMasteryRating(int fighter){
+    std::lock_guard<std::mutex> guard(rankedLock);
+    return rankedMasteryRatingsReady && rankedView.state==1 &&
+           fighter>=0 && (unsigned)fighter<rankedMasteryRatings.size() ? rankedMasteryRatings[fighter] : -1;
+}
+extern "C" void Port_RankedTopFighter(int fighter){
+    std::lock_guard<std::mutex> guard(rankedLock);
+    if(rankedTopFighter==fighter)return;
+    rankedTopFighter=fighter;
+    rankedTopRequest=0;nextRankedTop=0;rankedView.page=0;rankedView.topState=0;
+    rankedTotal=0;rankedEntries={};rankedPage();
+}
 extern "C" void Port_RankedRefresh(int refreshStatus){
     std::lock_guard<std::mutex> guard(rankedLock);
     Uint64 now=SDL_GetTicks();
@@ -813,7 +1679,9 @@ extern "C" void Port_RankedRefresh(int refreshStatus){
         if(!rankedStatusRequest)rankedView.state=-1;
     }
     if(!rankedTopRequest&&now>=nextRankedTop){
-        rankedTopRequest=profileRequest("ranked_top",args);
+        char filtered[64];
+        snprintf(filtered,sizeof(filtered),"{\"ruleset\":\"solo\",\"fighter\":%d}",rankedTopFighter);
+        rankedTopRequest=profileRequest("ranked_top",rankedTopFighter>=0?filtered:args);
         nextRankedTop=now+(rankedTopRequest?TopInterval:15000);rankedTopDeadline=now+ProfileTimeout;
         if(!rankedTopRequest&&rankedView.topState==0)rankedView.topState=-1;
     }
@@ -847,7 +1715,11 @@ extern "C" int Port_OnlineNicknameView(char name[20]){
         if(!nicknameRequest){nicknameState=BT4_NICKNAME_UNAVAILABLE;nextNicknameCheck=now+15000;}
     }
     if(name)snprintf(name,20,"%s",nickname.c_str());
-    return nicknameState;
+    return Bt4Signal_Ban(nullptr,0)?BT4_NICKNAME_BANNED:nicknameState;
+}
+extern "C" void Port_OnlineBanReason(char *out,unsigned size){
+    std::lock_guard<std::mutex> guard(rankedLock);
+    if(size&&!Bt4Signal_Ban(out,size))snprintf(out,size,"%s",banReason.c_str());
 }
 extern "C" int Port_OnlineNicknameSubmit(const char *name){
     std::lock_guard<std::mutex> guard(rankedLock);

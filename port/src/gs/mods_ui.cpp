@@ -94,14 +94,15 @@ static void picture(ImDrawList *dl, SDL_GPUTexture *tex, ImVec2 a, ImVec2 b, flo
 static float sTextL, sTextR;
 
 static void text(ImDrawList *dl, ImFont *font, const ModsCmd &c, float k, float ox, ImVec2 a) {
-    if (c.at + c.n > sDraw.chars) {
+    if (font == nullptr || c.n == 0 || c.at > sDraw.chars || c.n > sDraw.chars - c.at) {
         return;
     }
     const char *s = sDraw.text + c.at, *e = s + c.n;
     float size = c.f[2] * k;
+    if (!isfinite(size) || size < 1.0f) return;
     ImVec2 ts = font->CalcTextSizeA(size, FLT_MAX, 0.0f, s, e);
     if (c.f[6] > 0.0f && ts.x > c.f[6] * k && ts.x > 0.0f) { // fit: smaller, to the width given
-        size *= c.f[6] * k / ts.x;
+        size = fmaxf(1.0f, size * (c.f[6] * k / ts.x));
         ts = font->CalcTextSizeA(size, FLT_MAX, 0.0f, s, e);
     }
     if (c.flags & MODS_F_AFTER) {
@@ -264,6 +265,7 @@ static void portrait_face(ImDrawList *dl, SDL_GPUTexture *tex, const ModsCmd &c,
 }
 
 #include "tag_hud.h"
+#include "../../../include/hud_placement.h"
 void ModsUi_Draw(void) {
     if (gUiPresentW <= 0 || gUiPresentH <= 0 || !Mods_HudRead(&sDraw)) {
         return;
@@ -277,16 +279,24 @@ void ModsUi_Draw(void) {
     // (a picture that changed shape since the scripts drew: their layout keeps its own width, centred)
     float ox = (float)gUiPresentX + ((float)gUiPresentW - sDraw.w * k) * 0.5f, oy = (float)gUiPresentY;
     const float baseOx=ox,baseOy=oy;
+    float offsetX=0,offsetY=0;
     bool anchorVisible=true;
     ImFont *game = Ui_FontBold() != NULL ? Ui_FontBold() : ImGui::GetFont(), *ui = ImGui::GetFont();
     ImVec2 c0((float)gUiPresentX, oy), c1((float)(gUiPresentX + gUiPresentW), oy + (float)gUiPresentH);
     int clips = 0;
-    auto P = [&](float x, float y) { return ImVec2(ox + x * k, oy + y * k); };
+    auto P = [&](float x, float y) { return ImVec2(ox + offsetX + x * k, oy + offsetY + y * k); };
     static ImVec2 pts[MODS_HUD_POINTS];
 
     dl->PushClipRect(c0, c1, true);
     for (int i = 0; i < sDraw.count; i++) {
         const ModsCmd &c = sDraw.cmd[i];
+        if(c.kind==MODS_CMD_HUD_PLACEMENT){
+            int x=0,y=0;
+            if(c.i0)Port_HudGetOffset(c.i0,&x,&y);
+            offsetX=x*gUiPresentW/512.0f;
+            offsetY=y*gUiPresentH/448.0f;
+            continue;
+        }
         if(c.kind==MODS_CMD_ACTOR_ANCHOR){
             float x,y;
             anchorVisible=Port_TagRenderAllyAnchor(c.i0,c.i1,&x,&y)!=0;

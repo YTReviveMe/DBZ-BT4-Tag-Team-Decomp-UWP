@@ -1,9 +1,11 @@
 extern int TagBattle_Team(int),TagBattle_TeamIndex(int),TagBattle_TeamCount(int);
 extern int TagBattle_Active(void);
 #include "common.h"
+#include "battle/bt4_beam_parry.h"
 extern s32 TagBattle_Count(void);
 extern s32 TagBattle_Target(s32 actor);
 #include "battle/eft_det_a.h"
+#include "battle/eft_ae.h"
 
 #ifdef BT4_TAG_TEAM_EXPANDED
 static u32 sTagHitTargets[sizeof(((EftDetList *)0)->rec) / sizeof(EftDetRec)];
@@ -136,6 +138,9 @@ extern s32 EftHit_NotifyBlastTask(u32 idx, void *tri);
 /* The fighter's answer to a record that touches it (btl_char_coll_b.c). */
 extern s32 BtlColl_TryDodge(s32 objId, EftDetRec *hit);
 extern s32 BtlColl_TryDeflect(s32 objId, EftDetRec *hit);
+#ifdef BT4_DEV_BEAM_PARRY
+extern s32 BtlColl_TryBeamParry(s32 objId, s32 actor, EftDetRec *hit);
+#endif
 extern s32 BtlColl_TryReflect(s32 objId, EftDetRec *hit);
 extern s32 BtlColl_TryAbsorb(s32 objId, EftDetRec *hit);
 extern s32 BtlColl_TryGuard(s32 objId, EftDetRec *hit);
@@ -979,6 +984,12 @@ s32 EftDet_HitFighterMulti(EftDetRec *rec, s32 target, s32 idx) {
  * (found by EftDet_StagePass, which ran before) is dropped. Then the fighter answers, first yes wins: dodge
  * (nothing reported), deflect (0x40), reflect (0x80), absorb (0x20), then guard (2) or hit (1).
  * (The mix of `rec->` and `list->rec[i].` is what reproduces the original's two induction pointers.) */
+#ifdef BT4_DEV_BEAM_PARRY
+u32 *EftDet_BeamParryTaskTag(EftDetRec *rec) {
+    BtlTask *task = rec->task;
+    return task != NULL ? &task->tag : NULL;
+}
+#endif
 #ifdef BT4_TAG_TEAM_EXPANDED
 #include "tag_team_projectile_hits.inc"
 #endif
@@ -1020,6 +1031,17 @@ void EftDet_FighterPass(void) {
                 if (ok) {
                     list->rec[i].shape.hitFlags |= EFT_DET_HIT_FIGHTER;
                     EftHit_MarkLastHit(rec);
+#ifdef BT4_DEV_BEAM_PARRY
+                    if (getenv("BT4_RENDER_TEST") && getenv("BT4_TEST_BEAM_DEFENSE")) {
+                        fprintf(stderr, "beam fixture: contact type=%d shape=%d flags=%x\n", rec->type, rec->shape.type, rec->flags);
+                    }
+                    if (BtlColl_TryBeamParry(BattleSide_GetObjId(target), target, rec)) {
+                        if (getenv("BT4_RENDER_TEST") && getenv("BT4_TEST_BEAM_DEFENSE")) {
+                            fprintf(stderr, "beam fixture: contact parried\n");
+                        }
+                        continue;
+                    }
+#endif
                     if (BtlColl_TryDodge(target, rec)) {
                         continue;
                     }
@@ -1537,9 +1559,81 @@ void StgGround_Probe(s32 zone, EftDetBox *box, StgGroundOut *out, f32 minY) {
     *(u64 *)&ctx = 0;
     ctx.out = out;
     ctx.minY = minY;
-    z = BtlStage_GetZone(BtlStage_FindZoneNear(zone, &center));
+#ifdef PORT
+    extern s32 Battle_GetStage(void);
+    extern s32 BtlStage_NearSpawn(const EftDetVec *, f32);
+    const s32 ruins = out != NULL && Battle_GetStage() == 76;
+    const s32 ruinsSpawn = ruins && BtlStage_NearSpawn(&center, 105.0f);
+    if (ruins) {
+        /* Recover contact when the feet are already a little below the floor.
+         * The top of the query box must reach that same plane. */
+        ctx.minY -= 4.0f;
+        if (b.min[1] > ctx.minY) b.min[1] = ctx.minY;
+    }
+#endif
+    zone = BtlStage_FindZoneNear(zone, &center);
+    z = BtlStage_GetZone(zone);
     StgCol_SetModeAll();
     StgCol_QueryZone(&gStgGroundResult, z, &b, &ctx, StgGround_Cb);
+#ifdef PORT
+    {
+        extern s32 BtlStage_NextGroundZone(const EftDetVec *, s32);
+        /* Narrow cracks in the ruins' flat spawn floor: require solid static
+         * ground of the same height on both sides of the missing sample. */
+        if (ruins && out->y > minY + 1.0f) {
+            static const s32 axis[] = {0, 2};
+            static const f32 distance[] = {3.0f, 8.0f, 16.0f};
+            s32 a;
+            /* A seam may belong to the adjoining collision zone even when the
+             * broad phase picks this zone. Prefer its real triangles. */
+            if (!gStgGroundResult.hit) {
+                s32 neighbor = -1;
+                while ((neighbor = BtlStage_NextGroundZone(&center, neighbor)) >= 0) {
+                    EftDetResult result;
+                    if (neighbor != zone && StgCol_QueryZone(&result, BtlStage_GetZone(neighbor),
+                                                             &b, &ctx, StgGround_Cb)) {
+                        gStgGroundResult = result;
+                    }
+                }
+                if (gStgGroundResult.hit) return;
+            }
+            if (!ruinsSpawn) return; /* retain actual crater profiles beyond the spawn seams */
+            for (a = 0; a < 6; ++a) {
+                StgGroundOut edge[2];
+                EftDetResult result[2];
+                s32 side;
+                for (side = 0; side < 2; ++side) {
+                    const f32 delta = (side == 0 ? -1.0f : 1.0f) * distance[a / 2];
+                    EftDetBox shifted = b;
+                    EftDetVec sample = center;
+                    const s32 dim = axis[a % 2];
+                    StgGroundCtx ray = ctx;
+                    ray.minY = minY - 3.0f;
+                    shifted.min[dim] += delta;
+                    shifted.max[dim] += delta;
+                    if (dim == 0) sample.x += delta; else sample.z += delta;
+                    edge[side] = *out;
+                    edge[side].y = D_002FEAFC[0];
+                    edge[side].x = sample.x;
+                    edge[side].z = sample.z;
+                    ray.out = &edge[side];
+                    StgCol_QueryZone(&result[side], BtlStage_GetZone(BtlStage_FindZoneNear(zone, &sample)),
+                                     &shifted, &ray, StgGround_Cb);
+                }
+                if (result[0].ground && result[1].ground && !result[0].rec && !result[1].rec &&
+                    __builtin_fabsf(edge[0].y - edge[1].y) <= 0.4f &&
+                    (edge[0].y < out->y - 1.0f || !gStgGroundResult.hit) &&
+                    (edge[0].y <= minY + 12.0f || !gStgGroundResult.hit)) {
+                    out->y = (edge[0].y + edge[1].y) * 0.5f;
+                    out->flags = edge[0].flags;
+                    out->nrm = edge[0].nrm;
+                    gStgGroundResult = result[0];
+                    break;
+                }
+            }
+        }
+    }
+#endif
 }
 
 /* Per-frame ground query of a fighter object: probes below the body sphere's height at the object's position and

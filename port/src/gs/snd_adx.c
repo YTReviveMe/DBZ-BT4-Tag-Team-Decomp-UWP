@@ -21,12 +21,15 @@
 #include <SDL3/SDL.h>
 #include "../../include/plat_songs.h"
 
-/* Keep the selector's music independent of the battle and online RNGs. The
-   caller supplies the normalized music list without its final Random entry. */
-int PortSongs_SelectorTrack(const int *ids, int count) {
+int Port_RosterRoll(int count) {
+    static Uint64 state;
+    if (!state)
+        state = SDL_GetPerformanceCounter();
+    return SDL_rand_r(&state, count);
+}
+
+static int ShuffleTrack(const int *ids, int count, Uint64 *state, int *previous) {
     static const int battleTracks[] = {8, 9, 10, 11, 12, 13, 14, 15, 16};
-    static Uint64 randomState;
-    static int previous = -1;
     int previousIndex = -1;
     int index;
 
@@ -34,29 +37,38 @@ int PortSongs_SelectorTrack(const int *ids, int count) {
         ids = battleTracks;
         count = SDL_arraysize(battleTracks);
     }
-    if (!randomState)
-        randomState = SDL_GetPerformanceCounter();
+    if (!*state)
+        *state = SDL_GetPerformanceCounter();
     for (int i = 0; i < count; ++i) {
-        if (ids[i] == previous) {
+        if (ids[i] == *previous) {
             previousIndex = i;
             break;
         }
     }
     if (count > 1 && previousIndex >= 0) {
-        index = SDL_rand_r(&randomState, count - 1);
+        index = SDL_rand_r(state, count - 1);
         if (index >= previousIndex)
             ++index;
     } else {
-        index = SDL_rand_r(&randomState, count);
+        index = SDL_rand_r(state, count);
     }
-    previous = ids[index];
-    if (SDL_getenv("BT3_BGM_DEBUG"))
-        SDL_Log("Selector soundtrack: %d", previous);
-    return previous;
+    return *previous = ids[index];
 }
+
+/* Avoid repeating the previous soundtrack in consecutive selectors. */
+int PortSongs_SelectorTrack(const int *ids, int count) {
+    static Uint64 state;
+    static int previous = -1;
+    const int track = ShuffleTrack(ids, count, &state, &previous);
+    if (SDL_getenv("BT3_BGM_DEBUG"))
+        SDL_Log("Selector soundtrack: %d", track);
+    return track;
+}
+
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include "port_asset_bank.h"
 #include <stdlib.h>
 #include <string.h>
 #include "gs_internal.h"
@@ -64,6 +76,7 @@ int PortSongs_SelectorTrack(const int *ids, int count) {
 #include "adx_loop.h"
 #include "spatial_audio.h"
 #include "game_profile.h"
+#include "../../../include/menu/bt4_title_event.h"
 #ifdef BT4_TAG_TEAM_EXPANDED
 #include "../../include/bt4_jiren_voice.h"
 #endif
@@ -105,6 +118,7 @@ typedef struct Player {
 } Player;
 
 static Player sPlayers[MAX_PLAYERS];
+static int sEmotePausesMusic;
 extern int gPortMusicFollows; /* (below, with the volumes) */
 
 /* plat_sndstate.c: which players exist and, counted in vertical blanks, what they report: the part of this that is
@@ -144,7 +158,7 @@ static int adx_blanks(const char *path) {
             return PortSongs_IsFile(path) ? -1 : PortMa_Blanks(path);
         }
     }
-    fp = fopen(path, "rb");
+    fp = Port_BankFopen(path, "rb");
     if (fp == NULL) {
         return 0;
     }
@@ -606,7 +620,7 @@ static const char *voice_own_path(const char *path, char *buf, size_t size) {
     if(!other)return path;
     snprintf(buf, size, "%.*s%05d.bin", (int)(num - path), path, other - base);
     {
-        FILE *fp = fopen(buf, "rb");
+        FILE *fp = Port_BankFopen(buf, "rb");
         if (fp == NULL) {
             return path; /* (not there: the default one) */
         }
@@ -635,7 +649,7 @@ static void start(Player *p, const char *path) {
     if (!device()) {
         return;
     }
-    fp = fopen(path, "rb");
+    fp = Port_BankFopen(path, "rb");
     if (fp == NULL) {
         fprintf(stderr, "bt3: sound file not found: %s\n", path);
         return;
@@ -656,6 +670,8 @@ static void start(Player *p, const char *path) {
                 return; /* (PortMa_Start said why) */
             }
             PortMa_SetPan(p->ma, p->pan[0], p->pan[1]);
+            if (p == sPlayers && (p->paused || sEmotePausesMusic))
+                PortMa_Pause(p->ma, 1);
             p->stat = ADXT_STAT_PLAYING;
             apply_volume(p);
             if (getenv("BT3_SND_VERBOSE") != NULL) {
@@ -732,7 +748,7 @@ static void start(Player *p, const char *path) {
     p->stat = ADXT_STAT_PLAYING;
     apply_volume(p);
     SDL_SetAudioStreamGetCallback(p->stream, feed, p);
-    if (!SDL_BindAudioStream(sDevice, p->stream)) {
+    if (!(p == sPlayers && sEmotePausesMusic) && !SDL_BindAudioStream(sDevice, p->stream)) {
         fprintf(stderr, "bt3: sound stream: %s\n", SDL_GetError());
     }
 }
@@ -799,14 +815,69 @@ static int jiren_scream_path(int partition, int *file, char *path, size_t size) 
     *file += BT4_JIREN_NATIVE_LEAD_LINE - BT4_JIREN_SCREAM_LINE;
     base = SDL_GetBasePath();
     if (!base || SDL_snprintf(path, size, "%stbo/audio/jiren/%s.adx", base, language) >= (int)size) return 0;
-    clip = fopen(path, "rb");
+    clip = Port_BankFopen(path, "rb");
     if (!clip) return 0;
     fclose(clip);
     return 1;
 }
 #endif
 
+int Port_TitleEventPath(int asset, int japanese, char *path, int size) {
+    const char *base = SDL_GetBasePath();
+    const char *language = japanese ? "japanese" : Port_GameProfileEnglish() ? "english" : "spanish";
+    char relative[96];
+    FILE *fp;
+    int location;
+
+    switch (asset) {
+    case BT4_TITLE_ART:
+        SDL_strlcpy(relative, "tbo/ui/fukkatsu_title.png", sizeof(relative));
+        break;
+    case BT4_TITLE_BEERUS:
+    case BT4_TITLE_VEGETA:
+    case BT4_TITLE_FRIEZA:
+    case BT4_TITLE_GOKU: {
+        const char *const cast[] = {"beerus", "vegeta", "frieza", "goku"};
+        SDL_snprintf(relative, sizeof(relative), "tbo/ui/fukkatsu_%s.png", cast[BT4_TITLE_BEERUS - asset]);
+        break;
+    }
+    case BT4_TITLE_OST:
+        SDL_strlcpy(relative, "tbo/audio/fukkatsu/ost.mp3", sizeof(relative));
+        break;
+    case BT4_TITLE_GREETING:
+    case BT4_TITLE_CONFIRM:
+        SDL_snprintf(relative, sizeof(relative), "tbo/audio/fukkatsu/%s-%s.wav", language,
+                     asset == BT4_TITLE_GREETING ? "greeting" : "confirm");
+        break;
+    default:
+        return 0;
+    }
+    for (location = 0; location < 3; ++location) {
+        const char *prefix = location == 0 ? base : location == 1 ? "" : "port/";
+        if (!prefix || SDL_snprintf(path, (size_t)size, "%s%s", prefix, relative) >= size) continue;
+        fp = fopen(path, "rb");
+        if (fp) {
+            fclose(fp);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Start the title event's assets on the normal BGM and voice buses. */
+int Port_TitleEventPlay(void *adxt, int asset, int japanese) {
+    char path[512];
+    if (!adxt || !Port_TitleEventPath(asset, japanese, path, sizeof(path))) return 0;
+    start(adxt, path);
+    view_start(adxt, path, 1);
+    return 1;
+}
+
 void ADXT_StartAfs(void *adxt, int patid, int fid) {
+    if (patid == -1 && fid == BT4_TITLE_OST) {
+        Port_TitleEventPlay(adxt, fid, 0);
+        return;
+    }
     char path[512];
 
     if (adxt != NULL) {
@@ -845,6 +916,15 @@ void ADXT_StartFname(void *adxt, char *fname) {
     }
 }
 
+void Port_AdxLocalVoice(void *adxt, const char *path) {
+    Player *player = adxt;
+    if (player == NULL) return;
+    start(player, path);
+    if (!Port_NetActive()) {
+        view_start(player, path, 1);
+    }
+}
+
 void ADXT_Stop(void *adxt) {
     if (adxt != NULL) {
         stop(adxt);
@@ -864,7 +944,7 @@ void ADXT_Pause(void *adxt, int sw) {
     }
     if (p->ma != NULL) {
         p->paused = sw != 0;
-        PortMa_Pause(p->ma, p->paused);
+        PortMa_Pause(p->ma, p->paused || (p == sPlayers && sEmotePausesMusic));
     }
     else if (p->stream != NULL) {
         SDL_LockAudioStream(p->stream);
@@ -876,6 +956,23 @@ void ADXT_Pause(void *adxt, int sw) {
     } else {
         p->paused = sw != 0;
     }
+}
+
+void Port_EmotePauseMusic(int paused) {
+    if (sEmotePausesMusic == paused) return;
+    sEmotePausesMusic = paused;
+    Player *music = &sPlayers[0];
+    if (music->ma) {
+        PortMa_Pause(music->ma, music->paused || paused);
+    } else if (music->stream) {
+        /* Preserve queued samples, the decode cursor and native pause state. */
+        if (paused)
+            SDL_UnbindAudioStream(music->stream);
+        else if (!SDL_BindAudioStream(sDevice, music->stream))
+            fprintf(stderr, "bt4: restore battle music: %s\n", SDL_GetError());
+    }
+    if (getenv("BT3_SND_VERBOSE"))
+        fprintf(stderr, "bt4: emote battle music paused=%d cursor=%u\n", paused, music->pos);
 }
 
 void ADXT_SetOutVol(void *adxt, int vol) {

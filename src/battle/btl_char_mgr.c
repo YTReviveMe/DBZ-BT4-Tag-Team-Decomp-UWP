@@ -1,6 +1,7 @@
 extern int TagBattle_Team(int),TagBattle_TeamIndex(int),TagBattle_TeamCount(int);
 extern int TagBattle_Active(void);
 #include "common.h"
+#include "battle/bt4_private_balance.h"
 #ifdef PORT
 #include "battle/bt4_body_change.h"
 #endif
@@ -402,6 +403,12 @@ void BtlChar_OnModelLoaded(BtlMgrChr *chr) {
     s32 healthBoost = 0;
 #endif
     const TagHealthRule *healthRule = TagBattle_HealthRule(chr->side);
+#ifdef PORT
+    extern s32 BtlZw_BalancedMember(void *fighter, s32 member);
+    extern s32 BtlZw_BalancedActive(void *fighter);
+    s32 balance = BtlZw_BalancedActive(chr);
+    s32 balancedHealth = BtlMember_GetActive(chr)->gauge.health;
+#endif
 
 #ifdef BT4_TAG_TEAM_EXPANDED
     TagFusion_BeforeModelLoaded(chr);
@@ -414,11 +421,10 @@ void BtlChar_OnModelLoaded(BtlMgrChr *chr) {
     BtlChar_PoseToObj(chr, 1);
     BtlObjPose_CalcMatrices(obj);
 #ifdef PORT
-    if (!Bt4BodyChange_OnModelLoaded(chr)
+    if (Bt4BodyChange_OnModelLoaded(chr)) return;
 #ifdef BT4_TAG_TEAM_EXPANDED
-        && !TagFusion_OnModelLoaded(chr)
+    if (!TagFusion_OnModelLoaded(chr))
 #endif
-    )
 #endif
     switch (BtlAct_GetCurrent(chr)) {
     case 0xEC:
@@ -431,6 +437,7 @@ void BtlChar_OnModelLoaded(BtlMgrChr *chr) {
         s32 oldChara = BtlMember_GetActive(chr)->chara;
         s32 oldHealth = BtlMember_GetActive(chr)->gauge.health;
         s32 oldKi = BtlMember_GetActive(chr)->gauge.ki;
+        const s32 onlineBalance = Bt4Balance_UsesOnlineRules();
         m = BtlMember_GetActive(chr);
 #ifdef BT4_TAG_TEAM_EXPANDED
         if (Bt4_ExtraFormsAllowed() && m->chara == chr->newChara && m->costume != chr->newCostume &&
@@ -452,11 +459,15 @@ void BtlChar_OnModelLoaded(BtlMgrChr *chr) {
             }
             if (BtlParam_GetUnkAD(chr) & 1) g->health += 5000;
             if (BtlParam_GetUnkAD(chr) & 2) g->health += 10000;
+            if (onlineBalance && ((oldChara == 166 && m->chara == 136) || (oldChara == 197 && m->chara == 147))) {
+                g->health = oldHealth + 10000;
+            }
         }
-        if (BtlParam_GetUnkAD(chr) & 4) {
+        if ((BtlParam_GetUnkAD(chr) & 4) || (onlineBalance && oldChara == 197 && m->chara == 147)) {
             g->ki = g->kiMax;
-        } else if ((oldChara == 94 && m->chara == 70) || (oldChara == 126 && m->chara == 127) ||
-                   (oldChara == 199 && m->chara == 200) || (oldChara == 197 && m->chara == 147)) {
+        } else if ((m->chara == 70 && (oldChara == 94 || (onlineBalance && oldChara >= 91 && oldChara <= 95))) ||
+                   (oldChara == 126 && m->chara == 127) || (oldChara == 199 && m->chara == 200) ||
+                   (!onlineBalance && oldChara == 197 && m->chara == 147)) {
             g->ki = BtlUtil_Clamp(oldKi, 0, g->kiMax);
         }
 #ifdef BT4_TAG_TEAM_EXPANDED
@@ -501,6 +512,13 @@ void BtlChar_OnModelLoaded(BtlMgrChr *chr) {
         other = BtlMember_Get(chr, chr->fusionMember);
         if (other != NULL) {
             og = &other->gauge;
+#ifdef PORT
+            if (balance || BtlZw_BalancedMember(chr, chr->fusionMember)) {
+                const s32 combinedMax = g->healthMax + og->healthMax;
+                balance = 1;
+                if (combinedMax > 0) balancedHealth = 40000.0f * (g->health + og->health) / combinedMax + 0.5f;
+            }
+#endif
             m->bonus[0] = BtlUtil_Clamp(m->bonus[0] + other->bonus[0], -20, 40);
             m->bonus[1] = BtlUtil_Clamp(m->bonus[1] + other->bonus[1], -20, 40);
             m->bonus[2] = BtlUtil_Clamp(m->bonus[2] + other->bonus[2], -20, 40);
@@ -537,6 +555,12 @@ void BtlChar_OnModelLoaded(BtlMgrChr *chr) {
         m->chara = chr->newChara;
         m->costume = chr->newCostume;
         g->unk20 = chr->new20;
+#ifdef PORT
+        if (balance || BtlZw_BalancedActive(chr)) {
+            g->healthMax = 40000;
+            g->health = BtlUtil_Clamp(balancedHealth, 0, 40000);
+        }
+#endif
         break;
     case 0x104:
     case 0x106:
@@ -1470,6 +1494,7 @@ void BtlChar_AllocAll(s32 count) {
 /* Frees the roster. */
 void BtlChar_FreeAll(void) {
 #ifdef PORT
+    Bt4BodyChange_Reset();
     Bt3Gameplay_EndMatch();
 #endif
     Heap_Free(gBtlChars->unkC);

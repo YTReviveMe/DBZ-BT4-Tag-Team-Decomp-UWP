@@ -41,6 +41,8 @@ typedef int socklen_t;
 #define closesocket close
 #endif
 #include "gs_internal.h"
+#include "zw_sync.h"
+#include "zw_modnet.h"
 
 extern int Port_PadRead(int socket, unsigned char *data); /* gs_input.c: the keyboard and the controllers */
 void Port_NetLeave(void);
@@ -49,7 +51,8 @@ enum { PAD = 18, RING = 4096, REDUNDANT = 16, MAGIC = 0x4E335442 /* "BT3N" */ };
 enum { T_HELLO = 1, T_HELLO_ACK = 2, T_INPUT = 3, T_BYE = 4, T_PING = 5, T_PONG = 6, T_CONFIG = 7, T_CONFIG_ACK = 8,
        T_CHAT = 10 /* a line of text between the players (net_chat.c): its number, its length, its bytes. Not part of
                       the game: a copy without the chat ignores it, so NET_VERSION stays */,
-       T_FPRINT = 12 /* the sender's gameplay fingerprint (fprint_send, below); a copy without it ignores it */ };
+       T_FPRINT = 12 /* the sender's gameplay fingerprint (fprint_send, below); a copy without it ignores it */,
+       T_HUD_LATENCY = 13 /* optional display telemetry; older clients ignore it */ };
 /* The version of what goes over the line. The greeting and its answer carry it, and two copies that differ do not
    start a match (the input packets changed with version 2: times for the ping were added; a copy that read them
    the old way took them for input). 1 was releases 0.1.8 and 0.1.9, which said no version. */
@@ -79,6 +82,13 @@ static int sLobbyOther;
    how often and for how long it waited for the other player. */
 static uint32_t sEchoTs, sEchoAtMs;     /* the other side's last send time and when it arrived here */
 static int sPingMs = -1;
+/* Packed in player order so the render thread reads a consistent pair. */
+static SDL_AtomicInt sHudLatency;
+static unsigned sHudLatencySent;
+static unsigned sHudLatencyHeard;
+static unsigned sHudLatencySequence;
+static unsigned sHudLatencyPeerSequence;
+static int sHudLatencyPeer = -1;
 static unsigned sSecRoll, sSecRollTicks, sSecWaits, sSecWaitMs, sSecTicks;
 static int sShown[6] = {0, 0, 0, 0, 0, 0}; /* ping, rollbacks, depth x 10, waits, ms waited, why (wait_why): of the last second */
 
@@ -97,6 +107,7 @@ static int sGone; /* the other player said goodbye (2: because its check found t
 static char sGoneNote[160];
 extern void Port_UiNotice(const char *text); /* ui.cpp: a line over the picture for a few seconds */
 extern void Port_UiBanner(const char *text, int ms); /* ui.cpp: a line in the middle while the game waits */
+#include "profile_cards.h"
 extern void Gs_HoldFrame(void);                      /* gs_draw.c: the last picture again, with that line on it */
 extern const char *MenuTranslation_PortText(const char *id);
 extern const char *PortOnline_Text(const char *text);
@@ -126,6 +137,11 @@ void Port_NetAutomaticOptions(void) {
 
 int Port_NetRankedRequeueSupported(void) {
     return sRankedRequeueSupported && Port_RankedActive();
+}
+
+void Port_NetRequestRankedRematch(void) {
+    extern int Port_RankedPrepareRematch(void);
+    if (Port_RankedPrepareRematch()) sRankedRequeue = 1;
 }
 
 void Port_NetRequestRankedRequeue(void) {
@@ -289,6 +305,32 @@ int Port_NetSideOptions(int *camera, int *shake) {
 #define CAP_MARK 0x43410000u
 #define CAP_ADAPTIVE_TIMING 4u
 #define CAP_RANKED_REQUEUE 8u
+#define CAP_RANKED_SELECT_TIMER 128u
+#define RULE_RANKED_SELECT_TIMER (1u << 31)
+int Port_NetRankedSelectTimer(void) { return (sRules & RULE_RANKED_SELECT_TIMER) != 0; }
+#define CAP_Z_WARRIORS 64u /* the single-costume generated roster */
+#define CAP_ZW_STOCK_RESTART 256u
+#define CAP_WHEELO_THROW_FIX 32u
+static int sWheeloThrowFix;
+
+static ZwSync *sZwDirect;
+static int sZwDirectWanted;
+static int sZwDirectFallback, sZwDirectStock;
+
+static uint32_t zw_quick_offer(void) {
+    if (Lobby_Active() || Port_RankedActive()) return 0;
+    return CAP_Z_WARRIORS | CAP_ZW_STOCK_RESTART;
+}
+
+static void zw_direct_release(void) {
+    if (sZwDirect != NULL) {
+        Zws_Free(sZwDirect);
+        sZwDirect = NULL;
+        PortZw_NetRestore();
+    }
+    sZwDirectWanted = 0;
+    sZwDirectFallback = sZwDirectStock = 0;
+}
 #define TIMING_CONFIG_WORD (8 + NAME_LEN / 4)
 #define NET_SPEED_STANDARD 114
 static int sWantSpeed = NET_SPEED_STANDARD;
@@ -350,6 +392,10 @@ static int relay_delay_floor(int rttMs, int speed, int rollback) {
 
 static int sMode = -1; /* 0 off, 1 host, 2 join */
 static int sSock = -1, sMe, sDelay = 2, sConnected, sLoss, sLagMs;
+
+int Port_NetWheeloThrowFix(void) {
+    return sConnected && sWheeloThrowFix;
+}
 static struct sockaddr_in sPeer;
 static uint8_t sIn[2][RING][PAD]; /* [player][blank % RING] */
 static uint32_t sHave[2];         /* inputs known for blanks below this */
@@ -641,6 +687,11 @@ static void send_to_peer(const void *buf, int n) {
     net_send(buf, n, &sPeer);
 }
 
+static void zw_direct_send(void *context, int peer, const uint8_t *data, int length) {
+    (void)context;
+    if (peer == (sMode == 1 ? 1 : 0)) send_to_peer(data, length);
+}
+
 /* Do the two copies still compute the same game? Only button presses are exchanged, so nothing else would say:
    two copies that have come apart go on, each with its own fight, for good. Every SYNC_EVERY blanks each copy
    notes a number made of what must be the same on both (Port_NetDigest, headless.c: where the game is, and in a
@@ -806,6 +857,20 @@ static uint32_t sMyArrival, sTheirArrival; /* (0: not yet) */
 static int sMet;
 static char sBannerSaid[NAME_LEN + 8]; /* what session_banner last put up (empty: nothing yet in this session) */
 
+static void send_hud_latency(unsigned now) {
+    /* A client measures its own view of the round trip and reports it to its
+       opponent. This packet is independent of rollback and input histories. */
+    const int ping = sPingMs >= 0 ? sPingMs : sSetupRtt;
+    const int own = ping >= 0 && ping < 5000 ? ping + 1 : 0;
+    const int peer = now - sHudLatencyHeard < 4000 && sHudLatencyPeer >= 0 ? sHudLatencyPeer + 1 : 0;
+    SDL_SetAtomicInt(&sHudLatency, sMe ? peer | (own << 13) : own | (peer << 13));
+    if (sConnected && own && (!sHudLatencySequence || now - sHudLatencySent >= 1000)) {
+        uint32_t packet[] = {MAGIC, T_HUD_LATENCY, sSeed, ++sHudLatencySequence, (uint32_t)ping};
+        sHudLatencySent = now;
+        send_to_peer(packet, sizeof(packet));
+    }
+}
+
 static void send_inputs(void) {
     uint8_t pkt[IN_HEAD + REDUNDANT * PAD];
     uint32_t tsend = now_ms(), techo = sEchoTs, thold = sEchoTs != 0 ? tsend - sEchoAtMs : 0;
@@ -827,6 +892,7 @@ static void send_inputs(void) {
         memcpy(pkt + IN_HEAD + i * PAD, sIn[sMe][(base + i) % RING], PAD);
     }
     send_to_peer(pkt, (int)(IN_HEAD + n * PAD));
+    send_hud_latency(tsend);
 }
 
 /* The lines of text that are due to go to the other player (net_chat.c: each is sent a few times). */
@@ -1017,6 +1083,7 @@ static int spec_allowed(void) {
     if (Lobby_InMatch()) {
         return 1; /* (a lobby's match: its spectators are the lobby's, whatever this player's setting) */
     }
+    if (sZwDirect && PortZw_NetActive()) return 0;
     if (getenv("BT3_NET_SPECTATORS") != NULL) {
         return atoi(getenv("BT3_NET_SPECTATORS")) != 0;
     }
@@ -1119,14 +1186,21 @@ static uint32_t spec_check(const uint8_t *pkt, int n) {
     if (v[2] != FP_MARK && fp_required()) {
         return SPEC_NO_DATA; /* (says no data: a copy of 0.1.37, see FP_PEER_REQUIRED) */
     }
+    if (sSpecOpen && sWheeloThrowFix) {
+        uint32_t cap = 0;
+        if (n >= 36 + NAME_LEN) memcpy(&cap, pkt + 32 + NAME_LEN, sizeof(cap));
+        if ((cap & (0xFFFF0000u | CAP_WHEELO_THROW_FIX)) != (CAP_MARK | CAP_WHEELO_THROW_FIX))
+            return SPEC_NO_VERSION;
+    }
     return spec_allowed() ? 0 : SPEC_NO_OFF;
 }
 
 static void spec_setup_send(const struct sockaddr_in *to) {
-    uint32_t s[11 + 2 * NAME_LEN / 4] = {MAGIC, T_SPEC_SETUP, SPEC_VERSION, NET_VERSION, (uint32_t)sDelay, sRules, sSeed, sOpts[0], sOpts[1], 1, sLogN};
+    uint32_t s[12 + 2 * NAME_LEN / 4] = {MAGIC, T_SPEC_SETUP, SPEC_VERSION, NET_VERSION, (uint32_t)sDelay, sRules, sSeed, sOpts[0], sOpts[1], 1, sLogN};
     memcpy(&s[11], sNames[0], NAME_LEN);
     memcpy(&s[11 + NAME_LEN / 4], sNames[1], NAME_LEN);
-    net_send(s, sizeof(s), to);
+    s[11 + 2 * NAME_LEN / 4] = CAP_MARK | CAP_WHEELO_THROW_FIX;
+    net_send(s, (int)(sizeof(s) - (sWheeloThrowFix ? 0 : sizeof(s[0]))), to);
 }
 
 /* The host: a spectator's greeting. */
@@ -1555,6 +1629,11 @@ static int spec_packet(const uint8_t *pkt, int n, const struct sockaddr_in *from
             sOpts[0] = s[5];
             sOpts[1] = s[6];
             sSpecHead = s[8];
+            if (n >= 48 + 2 * NAME_LEN) {
+                uint32_t cap;
+                memcpy(&cap, pkt + 44 + 2 * NAME_LEN, sizeof(cap));
+                sWheeloThrowFix = (cap & (0xFFFF0000u | CAP_WHEELO_THROW_FIX)) == (CAP_MARK | CAP_WHEELO_THROW_FIX);
+            }
             memcpy(sNames[0], pkt + 44, NAME_LEN);
             memcpy(sNames[1], pkt + 44 + NAME_LEN, NAME_LEN);
             sNames[0][NAME_LEN - 1] = sNames[1][NAME_LEN - 1] = '\0';
@@ -1636,7 +1715,7 @@ static int spec_packet(const uint8_t *pkt, int n, const struct sockaddr_in *from
 
 /* The spectator's greeting, to `to` (the session's and the lobby's). */
 static void spec_hello_send(const struct sockaddr_in *to, int asking) {
-    uint32_t hello[8 + NAME_LEN / 4] = {MAGIC, T_SPEC_HELLO, SPEC_VERSION, NET_VERSION, 0, 0, 0};
+    uint32_t hello[9 + NAME_LEN / 4] = {MAGIC, T_SPEC_HELLO, SPEC_VERSION, NET_VERSION, 0, 0, 0};
     unsigned long long fp;
     if (fprint_mine(&fp)) {
         hello[4] = FP_MARK;
@@ -1645,6 +1724,7 @@ static void spec_hello_send(const struct sockaddr_in *to, int asking) {
     }
     memcpy(&hello[7], sMyName, NAME_LEN);
     hello[7 + NAME_LEN / 4] = (uint32_t)asking;
+    hello[8 + NAME_LEN / 4] = CAP_MARK | CAP_WHEELO_THROW_FIX;
     net_send(hello, sizeof(hello), to);
 }
 
@@ -1688,6 +1768,21 @@ static int receive(void) {
         memcpy(&magic, pkt, 4);
         memcpy(&type, pkt + 4, 4);
         if (magic != MAGIC) {
+            continue;
+        }
+        if (type >= ZWT_FIRST && type <= ZWS_LAST && sZwDirect && same_addr(&from, &sPeer)) {
+            const uint32_t restart = Zws_StockRestart(pkt, n);
+            if (restart && sMode == 2 && sZwDirectFallback && !sZwDirectStock &&
+                Zws_State(sZwDirect) != 1 && restart != Zws_Epoch(sZwDirect)) {
+                ZwSync *stock = Zws_Member(zw_direct_send, NULL);
+                if (stock) {
+                    Zws_Free(sZwDirect);
+                    sZwDirect = stock;
+                    PortZw_NetRestore();
+                    sZwDirectStock = 1;
+                }
+            }
+            Zws_Receive(sZwDirect, sMode == 1 ? 1 : 0, pkt, n, SDL_GetTicksNS());
             continue;
         }
         if (type >= T_LOBBY_FIRST && type <= T_LOBBY_LAST) { /* (a lobby's: from its members or its owner, net_lobby.c) */
@@ -1814,8 +1909,14 @@ static int receive(void) {
                     cap = 0;
                 }
                 if (!sConnected) {
+                    const uint32_t offer = zw_quick_offer();
+                    sZwDirectWanted = (offer & cap & CAP_Z_WARRIORS) != 0;
+                    sZwDirectFallback = (offer & cap & CAP_ZW_STOCK_RESTART) != 0;
+                    sWheeloThrowFix = !Port_RankedActive() && (cap & CAP_WHEELO_THROW_FIX) != 0;
                     sAdaptive = sAdaptiveOffer && sOptRoll == -2 && sAutoDelay && (cap & CAP_ADAPTIVE_TIMING);
                     sRankedRequeueSupported = Port_RankedActive() && (cap & CAP_RANKED_REQUEUE);
+                    sRules &= ~RULE_RANKED_SELECT_TIMER;
+                    if (Port_RankedActive() && (cap & CAP_RANKED_SELECT_TIMER)) sRules |= RULE_RANKED_SELECT_TIMER;
                 }
                 if (!(cap & 2)) { /* does not know the number: 120% if it knows that and it is that, else 100% */
                     sRules &= ~(0xFFu << RULE_SPEED_SHIFT);
@@ -1829,8 +1930,11 @@ static int receive(void) {
             sPeer = from; /* the host learns the other side's address from its greeting */
             sConnected = 1;
             ack[TIMING_CONFIG_WORD] = CAP_MARK | (sAdaptive ? CAP_ADAPTIVE_TIMING : 0) |
-                (sRankedRequeueSupported ? CAP_RANKED_REQUEUE : 0);
-            net_send(ack, (TIMING_CONFIG_WORD + (sAdaptive || sRankedRequeueSupported)) * 4, &sPeer);
+                (sRankedRequeueSupported ? CAP_RANKED_REQUEUE : 0) |
+                (sZwDirectWanted ? CAP_Z_WARRIORS : 0) |
+                (sZwDirectFallback ? CAP_ZW_STOCK_RESTART : 0) |
+                (sWheeloThrowFix ? CAP_WHEELO_THROW_FIX : 0);
+            net_send(ack, (TIMING_CONFIG_WORD + (ack[TIMING_CONFIG_WORD] != CAP_MARK)) * 4, &sPeer);
         } else if (type == T_HELLO_ACK && sMode == 2 && sFromLobby && n < 20) {
             /* an answer to the lobby's greeting, still in the socket the session took over: nothing to do */
         } else if (type == T_HELLO_ACK && sMode == 2) {
@@ -1861,11 +1965,24 @@ static int receive(void) {
                     if ((cap & 0xFFFF0000u) == CAP_MARK) {
                         sAdaptive = sAdaptiveOffer && (cap & CAP_ADAPTIVE_TIMING);
                         sRankedRequeueSupported = Port_RankedActive() && (cap & CAP_RANKED_REQUEUE);
+                        sZwDirectWanted = (cap & CAP_Z_WARRIORS) && zw_quick_offer();
+                        sZwDirectFallback = sZwDirectWanted && (cap & CAP_ZW_STOCK_RESTART);
+                        sWheeloThrowFix = !Port_RankedActive() && (cap & CAP_WHEELO_THROW_FIX) != 0;
                     }
                 }
                 memcpy(sNames[1], sMyName, NAME_LEN);
                 sCfgGot = 1;
                 sConnected = 1;
+            }
+        } else if (type == T_HUD_LATENCY && sConnected && n == 20) {
+            uint32_t report[3];
+            memcpy(report, pkt + 8, sizeof(report));
+            if (report[0] == sSeed && report[1] > sHudLatencyPeerSequence && report[2] < 5000) {
+                sHudLatencyPeerSequence = report[1];
+                sHudLatencyPeer = (int)report[2];
+                sHudLatencyHeard = now_ms();
+                if (report[1] == 1 && getenv("BT4_RENDER_TEST") && getenv("BT4_TEST_HUD_LATENCY"))
+                    fprintf(stderr, "hud latency: player=%d peer=%u ms\n", !sMe, (unsigned)report[2]);
             }
         } else if (type == T_FPRINT) {
             sDataBad |= fprint_differs(pkt, n);
@@ -1995,6 +2112,7 @@ static void net_start(int role, const char *host, const char *join) {
     fp_wait();
     sMode = role;
     sConnected = 0;
+    sWheeloThrowFix = 0;
     sTick = 0;
     memset(sIn, 0, sizeof(sIn));
     memset(sHave, 0, sizeof(sHave)); /* (a second session in one run starts as clean as the first) */
@@ -2092,6 +2210,10 @@ static void net_start(int role, const char *host, const char *join) {
     sFpHeard = 0;
     sEchoTs = 0;
     sPingMs = -1;
+    sHudLatencyPeer = -1;
+    sHudLatencySequence = sHudLatencyPeerSequence = 0;
+    sHudLatencySent = sHudLatencyHeard = 0;
+    SDL_SetAtomicInt(&sHudLatency, 0);
     sSecRoll = sSecRollTicks = sSecWaits = sSecWaitMs = sSecTicks = 0;
     memset(sShown, 0, sizeof(sShown));
     sApartAt = 0;
@@ -2137,7 +2259,7 @@ static void net_start(int role, const char *host, const char *join) {
     }
     memset(&local, 0, sizeof(local));
     local.sin_family = AF_INET;
-    local.sin_addr.s_addr = htonl(INADDR_ANY);
+    local.sin_addr.s_addr = htonl(getenv("BT4_RENDER_TEST") && getenv("BT4_NET_TEST_LOOPBACK") ? INADDR_LOOPBACK : INADDR_ANY);
     memset(&sPeer, 0, sizeof(sPeer));
     sPeer.sin_family = AF_INET;
     sSeed = 0;
@@ -2235,8 +2357,8 @@ static void net_start(int role, const char *host, const char *join) {
             uint32_t hello[5 + NAME_LEN / 4] = {MAGIC, T_HELLO, NET_VERSION};
             memcpy(&hello[3], sMyName, NAME_LEN);
             hello[3 + NAME_LEN / 4] = sOpts[1];
-            hello[4 + NAME_LEN / 4] = CAP_MARK | 3 | (sAdaptiveOffer ? CAP_ADAPTIVE_TIMING : 0) |
-                (Port_RankedActive() ? CAP_RANKED_REQUEUE : 0);
+            hello[4 + NAME_LEN / 4] = CAP_MARK | 3 | zw_quick_offer() | (sAdaptiveOffer ? CAP_ADAPTIVE_TIMING : 0) |
+                (Port_RankedActive() ? CAP_RANKED_REQUEUE | CAP_RANKED_SELECT_TIMER : CAP_WHEELO_THROW_FIX);
             fprint_send(&sPeer);
             net_send(hello, sizeof(hello), &sPeer);
             if (sJoinAlt.sin_port != 0) {
@@ -2410,6 +2532,8 @@ static void net_start(int role, const char *host, const char *join) {
         memcpy(sIn[1][i], kIdle, PAD);
     }
     sHave[0] = sHave[1] = (uint32_t)sDelay + 1;
+    if (getenv("BT4_RENDER_TEST") && getenv("BT4_BALANCE_WIRE_AUDIT"))
+        fprintf(stderr, "bt4: negotiated Wheelo throw rule=%d\n", sWheeloThrowFix);
     if (sMode == 3) {
         fprintf(stderr, "bt3: net: spectating \"%s\" vs \"%s\": the host has %u blanks of the match; game speed %d%%\n", sNames[0], sNames[1], (unsigned)sSpecHead,
                 rules_speed());
@@ -2726,32 +2850,9 @@ const char *Port_LobbyRivalRegion(void) {
     return Port_LobbyRegionName(sRivalRegion);
 }
 
-/* Puts `line` into `text` with {name}, {region} and {ms} replaced. */
-static void banner_fill(char *text, size_t size, const char *line, const char *name, const char *region, int ms) {
-    size_t i, k, n;
-    char num[16];
-
-    snprintf(num, sizeof(num), "%d", ms);
-    for (i = n = 0; line[i] != '\0' && n + 1 < size; i++) {
-        const char *put = strncmp(line + i, "{name}", 6) == 0 ? name : strncmp(line + i, "{region}", 8) == 0 ? region : strncmp(line + i, "{ms}", 4) == 0 ? num : NULL;
-        if (put != NULL) {
-            for (k = 0; put[k] != '\0' && n + 1 < size; k++) {
-                text[n++] = put[k];
-            }
-            i += put == name ? 5 : put == region ? 7 : 3;
-        } else {
-            text[n++] = line[i];
-        }
-    }
-    text[n] = '\0';
-}
-
-/* What the screen says while a session starts (the picture stands still meanwhile: Gs_HoldFrame keeps showing it
-   with this line on it). Before the other player's name is known: that their game is being reached; then that they
-   are there, by name. The lines are the port catalog's (net/connecting, net/rival_here; {name} is replaced). */
 static void session_banner(void) {
-    const char *other = sNames[!sMe], *line, *region = Port_LobbyRivalRegion();
-    char text[256], said[sizeof(sBannerSaid)], name[NAME_LEN];
+    const char *other = sNames[!sMe], *region = Port_LobbyRivalRegion();
+    char said[sizeof(sBannerSaid)], name[NAME_LEN];
     size_t i, k;
     int ms = sPingMs >= 0 ? sPingMs : sSetupRtt;
 
@@ -2770,39 +2871,7 @@ static void session_banner(void) {
         return;
     }
     snprintf(sBannerSaid, sizeof(sBannerSaid), "%s", said);
-    if (k == 0) {
-        line = MenuTranslation_PortText("net/connecting");
-        Port_UiBanner(PortOnline_Text(line != NULL ? line : "Connecting to your rival..."), 0);
-        return;
-    }
-    if (region[0] != '\0') { /* a quick match: where the rival is */
-        line = MenuTranslation_PortText("net/rival_from");
-        if (line == NULL) {
-            line = "Your rival \"{name}\" from {region} is here! The match begins.";
-        }
-    } else {
-        line = MenuTranslation_PortText("net/rival_here");
-        if (line == NULL) {
-            line = "Your rival \"{name}\" is here! The match begins.";
-        }
-    }
-    banner_fill(text, sizeof(text), PortOnline_Text(line), name, region, ms);
-    if(Port_RankedActive()){
-        int points=Port_RankedRivalPoints(name);
-        if(points>=0){
-            k=strlen(text);
-            if(k+1<sizeof(text))text[k++]='\n';
-            snprintf(text+k,sizeof(text)-k,PortOnline_Text("Ranked points: %d"),points);
-        }
-    }
-    if (ms >= 0) { /* the round trip, as measured once the two are connected */
-        char more[96];
-        line = MenuTranslation_PortText("net/round_trip");
-        banner_fill(more, sizeof(more), PortOnline_Text(line != NULL ? line : "Round trip: ~{ms} ms"), name, region, ms);
-        k = strlen(text);
-        snprintf(text + k, sizeof(text) - k, "\n%s", more);
-    }
-    Port_UiBanner(text, 0);
+    Port_UiEncounter(sNames[sMe][0] ? sNames[sMe] : sMyName, name, region, ms);
 }
 
 /* While the game's thread waits for the other side during a session's start: the line, and the picture. */
@@ -3079,6 +3148,10 @@ static void ranked_outcome(unsigned tick){
         int abortPad=bits&8?Port_RankedPauseAbortPad():-1;
         Port_RankedObserve(state,bits,tick,sRollMax>0?sChecked:tick,sResim||gPortResim,abortPad<0?-1:abortPad==sMe);
         if(!sResim&&!gPortResim){
+            if(Port_RankedTakePerformanceCancel()){
+                NetIo_End(3,"Ranked match cancelled because the game could not maintain 60 FPS.");
+                return;
+            }
             int rating=0,delta=0,result=Port_RankedResult(&rating,&delta);
             if(result!=2&&result!=3)notified=0;
             else if(result==2&&!notified){
@@ -3455,6 +3528,7 @@ void Port_NetSessionEnd(void) {
     int keepLobby;
 
     sSessionsEnded++;
+    zw_direct_release();
     sRivalRegion[0] = '\0';
     keepLobby = Lobby_SessionEnded(sMode == 3 && sSpecRejoin);
     if (wasLobby) sSpecRejoin = 0;
@@ -3483,6 +3557,55 @@ void Port_NetSessionEnd(void) {
 int Port_NetWarp(void) {
     return Port_NetSession() && !sArrived;
 }
+int Port_NetPrepareWarriors(void) {
+    extern int Port_TagNetwork(void);
+    if (sZwDirect == NULL && sConnected && sMode != 3 && sZwDirectWanted && !sDataBad && !Port_TagNetwork()) {
+        sZwDirect = sMode == 1
+            ? Zws_Owner(2, 0, 1, (uint32_t)SDL_GetPerformanceCounter() | 1u, zw_direct_send, NULL)
+            : Zws_Member(zw_direct_send, NULL);
+        const uint64_t began = SDL_GetTicksNS();
+        Port_UiBanner("Sharing custom characters...", 0);
+        while (sZwDirect && Zws_State(sZwDirect) != 1 && !sGone && !sDataBad &&
+               SDL_GetTicksNS() - began < UINT64_C(125000000000)) {
+            receive();
+            Zws_Tick(sZwDirect, SDL_GetTicksNS());
+            if (Zws_State(sZwDirect) < 0) {
+                if (!sZwDirectFallback || sZwDirectStock) break;
+                if (sMode == 1) {
+                    const uint32_t previous = Zws_Epoch(sZwDirect);
+                    uint32_t epoch = previous + 1u;
+                    if (!epoch) epoch = 1u;
+                    ZwSync *stock;
+                    Zws_Free(sZwDirect);
+                    PortZw_NetRestore();
+                    stock = Zws_StockOwner(2, 0, 1, epoch, previous, zw_direct_send, NULL);
+                    sZwDirect = stock;
+                    sZwDirectStock = 1;
+                    Port_UiBanner("Using the original roster...", 0);
+                }
+            }
+            Gs_HoldFrame();
+            SDL_Delay(2);
+        }
+        Port_UiBanner(NULL, 0);
+        if (Zws_State(sZwDirect) != 1 || sGone || sDataBad) {
+            Port_UiNotice(Zws_Error(sZwDirect));
+            zw_direct_release();
+            Port_NetLeave();
+            return 0;
+        }
+        if (!PortZw_NetActive()) {
+            Port_UiNotice("The shared Z Warriors roster did not finish loading.");
+            zw_direct_release();
+            Port_NetLeave();
+            return 0;
+        }
+        if (getenv("BT4_RENDER_TEST"))
+            fprintf(stderr, "BT4 Z Warriors: direct shared roster ready\n");
+    }
+    return 1;
+}
+
 void Port_NetArrived(void) {
     sArrived = 1;
     fprintf(stderr, "bt3: net: the start-up is over at blank %u, %u ms after connecting: the character select\n", (unsigned)sTick, (unsigned)(now_ms() - sStartedMs));
@@ -3668,7 +3791,7 @@ int Port_LobbyStart(int host, const char *address, int port) {
     if (host) {
         memset(&local, 0, sizeof(local));
         local.sin_family = AF_INET;
-        local.sin_addr.s_addr = htonl(INADDR_ANY);
+        local.sin_addr.s_addr = htonl(getenv("BT4_RENDER_TEST") && getenv("BT4_NET_TEST_LOOPBACK") ? INADDR_LOOPBACK : INADDR_ANY);
         local.sin_port = htons((uint16_t)port);
         if (bind(sSock, (struct sockaddr *)&local, sizeof(local)) != 0) {
             sLobby = -1;
@@ -3743,6 +3866,7 @@ const char *Port_NetLanAddress(void) {
     socklen_t len = sizeof(me);
     int s;
 
+    if (getenv("BT4_RENDER_TEST") && getenv("BT4_NET_TEST_LOOPBACK")) return "127.0.0.1";
     if (asked != 0 && now - asked < 5000000000ull) {
         return text;
     }
@@ -4187,6 +4311,25 @@ void Port_LobbyAuto(void) {
     const char *what = getenv("BT3_LOBBY");
     int now;
 
+    if (what && getenv("BT4_RENDER_TEST") && getenv("BT4_TEST_ONLINE_NICK")) {
+        static int nicknameCheck;
+
+        if (nicknameCheck < 2) {
+            if (!nicknameCheck) {
+                Port_OnlineNicknameBegin();
+                nicknameCheck = 1;
+            }
+            now = Port_OnlineNicknameView(NULL);
+            if (now == BT4_NICKNAME_REQUIRED || now == BT4_NICKNAME_OPTIONAL) {
+                Port_OnlineNicknameSubmit(getenv("BT4_TEST_ONLINE_NICK"));
+            }
+            if (now != BT4_NICKNAME_READY && now != BT4_NICKNAME_DISABLED) {
+                return;
+            }
+            nicknameCheck = 2;
+        }
+    }
+
     lobby_background();
     if (!Port_NetSession()) {
         Lobby_Pump(); /* (the eight-place lobby, outside its matches: net_lobby.c) */
@@ -4293,6 +4436,12 @@ void Port_LobbyLaunch(void) {
    blanks per going back x 10, waits per second, ms waited per second, the rollback limit (0: waiting for each
    other), the input delay, whether it is chosen from the ping, why the waits of the last second were (1: the other
    game behind, 2: nothing came), the blank the two games came apart at (0: they agree). */
+void Port_NetHudLatency(int *out) {
+    const int packed = SDL_GetAtomicInt(&sHudLatency);
+    out[0] = (packed & 8191) - 1;
+    out[1] = (packed >> 13) - 1;
+}
+
 int Port_NetStats(int *out) {
     if (sMode <= 0 || sMode == 3 || !sConnected) {
         return 0;
@@ -4395,7 +4544,6 @@ static void lobby_background(void) {
         sLobbyBg = 0;
     } else if (now == 2) {
         sLobbyBg = 0;
-        Port_UiNotice("Tenkaichi Budokai Online: your opponent is here! The match begins.");
         Port_LobbyLaunch();
     } else if (now <= 0) {
         sLobbyBg = 0;
@@ -4438,7 +4586,7 @@ int NetIo_Open(int port) {
 #endif
     memset(&local, 0, sizeof(local));
     local.sin_family = AF_INET;
-    local.sin_addr.s_addr = htonl(INADDR_ANY);
+    local.sin_addr.s_addr = htonl(getenv("BT4_RENDER_TEST") && getenv("BT4_NET_TEST_LOOPBACK") ? INADDR_LOOPBACK : INADDR_ANY);
     local.sin_port = htons((uint16_t)port);
     if (sSock < 0 || bind(sSock, (struct sockaddr *)&local, sizeof(local)) != 0 || getsockname(sSock, (struct sockaddr *)&local, &len) != 0) {
         if (sSock >= 0) {

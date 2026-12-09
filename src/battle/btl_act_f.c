@@ -3,6 +3,7 @@ extern int TagBattle_Active(void);
 extern s32 Bt4_HasRecoveryVariant(void *chr);
 #include "battle/btl_act_f.h"
 #include "battle/bt4_balance.h"
+#include "battle/bt4_private_balance.h"
 #include "battle/btl_char_mgr.h"
 
 /*
@@ -631,6 +632,11 @@ void BtlAct_SuperBeamHandler(BtlSuperChr *chr, s32 phase) {
         case 0x127:
         case 0x149:
             aim = 1;
+            {
+                extern f32 Bt4Balance_SuperStartup(BtlSuperChr *, s32);
+                f32 rate = Bt4Balance_SuperStartup(chr, cls);
+                if (rate > 1.0f) BtlAnim_SetStep(chr, 2.0f * rate);
+            }
             BtlAnim_AdvanceThen(chr, SUPER_ANIM(cls, 1), 0.0f, 0);
             BtlSuper_RequestHitStop(chr, 0);
             BtlSuper_SetClass(chr, cls);
@@ -1771,7 +1777,7 @@ extern void BtlChar_ResetUnk1310(ActGChr *chr);
 extern void BtlChange_RequestObject(s32 player, s32 id, s32 costume, s32 variant, s32 slot);
 extern void BtlPartner_LinkToOwner(ActGChr *chr);
 extern void BtlPartner_SetFlag80(ActGChr *chr, s32 on);
-extern void BtlPartner_PlayAnim(ActGChr *chr, s32 anim);
+extern void BtlPartner_PlayTechniqueAnim(ActGChr *chr, s32 anim, s32 move);
 extern s32 BtlPartner_StepAnim(ActGChr *chr);
 extern void BtlPartner_Release(ActGChr *chr);
 #define BtlMember_Damage ((void (*)(ActGChr *chr, s32 amount, s32 flags))BtlMember_Damage)
@@ -2295,7 +2301,7 @@ void BtlAct_SuperRushSequenceHandler(ActGChr *chr, s32 phase) {
                                 }
                             }
                         }
-                        BtlPartner_PlayAnim(chr, level - chr->thr.unk18 + 0x19D);
+                        BtlPartner_PlayTechniqueAnim(chr, level - chr->thr.unk18 + 0x19D, slot - 2);
                     }
                     BtlPartner_StepAnim(chr);
                 }
@@ -3313,6 +3319,11 @@ void BtlActThrow_SetupDamage(ActGChr *chr, s32 extraHit) {
         chr->queue.hits++;
     }
     damage = BtlAtk_GetDamage(chr);
+    {
+        extern s32 BtlCharApi_GetChara(s32 actor);
+        const Bt4BalanceRule *rule = Bt4Balance_Rule(BtlCharApi_GetChara(chr->objId));
+        damage = damage * (100 + rule->throwPercent) / 100;
+    }
     chr->queue.unk0 = damage;
     chr->queue.total = damage;
     chr->queue.perHit = damage / (chr->queue.hits + 5);

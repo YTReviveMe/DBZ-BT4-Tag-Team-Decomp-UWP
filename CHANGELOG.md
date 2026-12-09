@@ -1,3 +1,235 @@
+# BT4decomp 0.1.40.0 R1 3.0
+
+- Restored the native-style Z Warriors menu label and fitted the reserve fighter portrait to its HUD frame.
+- Z Warriors retain their clean outfit and palette through damage and status effects. Old generated packs are rebuilt from the saved warrior recipe.
+- Ranked badges now follow the requested thresholds. Bronze starts at 0, Silver at 1000, Gold at 2500, Diamond at 3000, and Kacchin Steel at 5000.
+- Restored the Dragon Homing follow-up and Tag Team behavior from the R3 1.5 release.
+- Practice clears the previous online session before loading its fighter selector.
+- Local battles and the character reference use the selected Z Warrior costume. Composed models retain their texture layout when a battle requests a damaged variant.
+- Workshop resolves dependencies from the shared warrior library in both game editions. BT3 appearances stay in the custom roster.
+- The character preview can zoom out past its starting position. The fighter selector bounds the crop used to construct the small portrait.
+- The modern HUD uses the standard fighter portrait outside Tag Team. Compatible quick matches can retry with the standard roster if the shared fighters differ.
+- On Windows, F1 Performance includes a Stuttering Fix that disables DirectInput after restarting the game.
+
+<!-- bt4-update:en
+Restores the Z Warriors menu label, fits reserve portraits, keeps Z Warriors in their clean outfit during battle, and updates the Ranked badge thresholds. Restores the Dragon Homing follow-up and the previous Tag Team behavior. Updates Practice, Z Warriors, Workshop, the modern HUD and quick match. Adds a Windows Stuttering Fix in F1.
+-->
+
+<!-- bt4-update:es
+Restaura el rótulo de Z Warriors, encuadra los retratos de relevo, conserva el traje limpio en combate y actualiza los rangos de Clasificatorias. Restaura la acometida dragón y el comportamiento anterior de Tag Team. Actualiza Práctica, Z Warriors, Workshop, el HUD moderno y partida rápida. Añade Stuttering Fix en F1 para Windows.
+-->
+
+<!-- bt4-update:pt
+Restaura o título de Z Warriors, enquadra os retratos de reserva, mantém o traje intacto em combate e atualiza os limites das ranqueadas. Restaura a perseguição do dragão e o comportamento anterior do Tag Team. Atualiza Treino, Z Warriors, Workshop, HUD moderno e partida rápida. Adiciona Stuttering Fix no F1 para Windows.
+-->
+
+# BT4decomp 0.1.40.0 R4 2.0
+
+## Combat and Training
+
+- Fixed the directional Triangle Vanish getting stuck after earlier combos. After a heavy hit, press Triangle and move the stick to choose where the follow-up strike lands.
+- Fixed Practice returning to the menu when the fighter selector could not load with Z Warriors.
+
+## Ranked and Character Mastery
+
+- Ranked matchmaking starts without a fighter preselection. Choose your fighter after matching, with one minute to lock in.
+- Open Character Mastery from the Online menu to browse each fighter’s progress. Transformations share the base fighter’s mastery.
+
+## Online Tournament
+
+- Supports up to 32 players. Quarterfinals and semifinals are first to two, the final is first to three, and third place is first to one. A two-player bracket begins in the final.
+- Return to character selection between games to change fighters. Tournaments use the stock roster.
+- Press Select to export the bracket as JSON.
+
+<!-- bt4-update:en
+Triangle Vanish resets between combos. Practice opens the fighter selector. Ranked restores post-matchmaking fighter selection with a one-minute timer and adds a separate Character Mastery library. Tournaments add series rules, a third-place match, and JSON export.
+-->
+<!-- bt4-update:es
+El vanish de triángulo vuelve a estar disponible entre combos. Práctica abre el selector. Clasificatorias vuelve a elegir luchador tras el emparejamiento, con un minuto de límite y una biblioteca de maestrías aparte. Torneo añade series, tercer puesto y exportación JSON.
+-->
+<!-- bt4-update:pt
+O teletransporte com Triângulo volta a funcionar entre combos. O Treino abre o seletor. As ranqueadas voltam à seleção após encontrar um rival, com um minuto de limite e uma biblioteca de maestria separada. O Torneio inclui séries, disputa pelo terceiro lugar e exportação JSON.
+-->
+
+# BT4decomp 0.1.40.0 R4 1.0
+
+Compared with the public [R1 1.5 release](https://github.com/NauTaro/DBZ-BT4-Tag-Team-Decomp/releases/tag/v0.1.39.6-R1.5).
+
+## Ranked, Duel and Tag Team
+
+- Ranked uses Elo for matches with two advance picks. Choose a fighter before searching, view a 3D preview, and check character mastery. Alternate forms share their base fighter's mastery.
+- Hold up or down for faster scrolling in the Ranked fighter list. L1 and R1 move by five fighters. The model preview waits briefly while scrolling so the list responds immediately.
+- The Ranked guide explains Elo, matchmaking filters, fighter mastery and confirmed quits in English, Spanish and Portuguese. All sections fit in one panel.
+- Private rooms keep the start request while the connection or shared roster is being prepared. If roster sharing stalls or a spectator leaves during synchronization, both fighters can start with the stock roster.
+- The five Ranked cards appear in the Ranked menu, in Match Found and in combat. Gold, Diamond and Kacchin Steel have animated artwork. Combat profile cards sit below the health gauges and display player flags.
+- Ranked matches on World Tournament variants continue after a ring-out. Other modes retain their stage rules.
+- Adaptive Duel opponents use recent guard, charge and attack patterns to choose counters. Tag Team radial controls and HUD stay in Tag Team.
+
+## Z Warriors
+
+- Custom fighters retain the composed Color 1 model across clothing-damage events. Stock fighters still use their own damage variants.
+- Custom portraits fit inside the hexagonal fighter-select frame. High-resolution photos retain their size and use a smooth mask. Existing photos are updated when first used in the selector.
+- Online sharing rebuilds one playable costume and reuses cached portraits for matching recipes. Transfers recover dropped packets sooner. Quick matches and classic lobbies use the stock roster when the clients advertise different Z Warriors sharing versions.
+- The combat chat hotkey opens the input field. Press Enter to submit or Escape to close it. A letter used as the hotkey can be typed into a message once the field is open.
+
+- Create a warrior in the editor, save it and reopen its colours, glow and transformation settings.
+- Import BT3 warriors through the Workshop. BT3 appearances and native BT4 bodies can coexist.
+- The appearance picker uses larger portraits drawn from the character selection artwork. The name, costume and preview controls have dedicated space.
+- Fixed the editor crash when opening Zaiko and other fighters that need a fallback portrait. The renderer now checks the texture table and uses BT4's portrait bank.
+- Fixed borrowed shading rejecting a fighter whose original textures already fit. Changing the shading alone preserves the body's texture layout.
+- Borrowed Dragon Fist techniques load the original dragon model and finish their cinematics. Soul Punisher clears any unrelated cinematic actor inherited from the base fighter.
+- Imported recipes retain the technique's own effects if a replacement uses an incompatible effect type.
+- Configure transformation costs, auras and directional inputs. Custom teams support Fusion Dance and Potara with a living partner.
+- Share custom fighters between compatible clients. Local Tag Team and regular Team Battle support custom fighters. Online Tag Team uses the stock roster.
+
+## Character balance
+
+These changes apply in Online and Training.
+
+- Saibaman uses Kid Trunks' ki-blast firing animation.
+- Doore's False Courage lasts 20 seconds.
+- Super Saiyan 3 Gotenks regenerates up to three ki bars passively.
+- Orange Piccolo's two Blast 2 attacks cost three ki bars each.
+
+Pending in the next tester build
+
+- Dr. Wheelo's throw deals double damage in Training and in casual matches between builds that support the correction. Mixed builds use the same legacy throw rule.
+
+## Menus, online and installation
+
+- Includes the Fukkatsu title screen and Ranked 2.0 from the previous build.
+- Ranked wins and losses have fields on both the Match Found card and the Profile screen.
+- Select a country flag in the profile editor. Search by country name or code, or clear the flag at any time.
+- Sign in with a name and password or play as a guest with your existing local identity. The account recovery link opens Discord support.
+- Windows lets SDL detect DirectInput controllers.
+- The updater installs the BT3 appearance bank. Existing installations verify indexed asset packages before removing eligible loose copies.
+
+<!-- bt4-update:en
+- Create, save and reopen custom fighters with colours, glow and transformation settings.
+- Browse full selection artwork for BT3 and BT4 fighters in the appearance picker.
+- Fixed Zaiko's fallback portrait crash and a texture allocation failure with borrowed shading.
+- Custom transformations, Fusion Dance and Potara are supported. Tag Team uses the original roster.
+- Includes the Fukkatsu title screen, Ranked 2.0 and win/loss fields in Match Found and Profile.
+- Play as a guest or sign in with a password. Recovery opens Discord support.
+- The updater installs the BT3 appearance bank and verifies compact game packages.
+-->
+
+# BT4decomp 0.1.39.6 R3 1.7
+
+- Dios Tube replays show both players' names and recorded ping when available.
+- Restored saving and displaying high-resolution profile photos.
+
+# BT4decomp 0.1.39.6 R3 1.4
+
+- Goku (End) keeps his chosen outfit and its battle damage through transformations. Fixed texture corruption when reloading larger models.
+- Tournament fighters can confirm Ready from the lobby or bracket. Fixed bracket synchronization in tournaments with more than eight entrants.
+- Ranked match cards can display each player's wins and losses when the server provides their record.
+- Celebrate Me's audio is louder in battle.
+- Dios Tube features up to ten Ranked duels from the last 24 hours. Browse looping highlights or watch the full fight with pause and free camera. The catalogue resets on Sundays at 23:59 Argentina time.
+
+<!-- bt4-update:en
+- Fixed damaged outfits for Goku (End) and Ready prompts in large tournaments.
+- Updated Ranked match cards and increased the Celebrate Me emote volume.
+- Watch Ranked highlights and full replays in Tenkaichi Budokai Online → Dios Tube.
+-->
+<!-- bt4-update:es
+- Corregidos los trajes dañados de Goku (Fin) y el botón Listo en torneos grandes.
+- Actualizadas las tarjetas de Clasificatorias y aumentado el volumen de Celebrate Me.
+- Mira las repeticiones completas en Tenkaichi Budokai Online → Dios Tube.
+-->
+<!-- bt4-update:pt
+- Corrigidos os trajes danificados de Goku (Fim) e o botão Pronto em torneios grandes.
+- Atualizados os cartões das ranqueadas e aumentado o volume do Celebrate Me.
+-->
+
+# BT4decomp 0.1.39.6 R3 1.3
+
+- Fixed a crash when opening Tenkaichi Budokai Online if the game could not allocate memory to load fighter names.
+
+<!-- bt4-update:en
+- Fixed a crash when opening Tenkaichi Budokai Online if fighter names could not be loaded due to insufficient game memory.
+-->
+<!-- bt4-update:es
+- Corregimos un cierre al abrir Tenkaichi Budokai Online cuando faltaba memoria interna del juego para cargar los nombres de los luchadores.
+-->
+<!-- bt4-update:pt
+- Corrigimos um encerramento ao abrir o Tenkaichi Budokai Online quando faltava memória interna do jogo para carregar os nomes dos lutadores.
+-->
+
+# BT4decomp 0.1.39.6 R3 1.2
+
+- New profile photos appear sharper. Ranked match cards now show a larger portrait, the player's nickname, and their points, wins, and losses.
+- Your personalized card now appears on the right of the Profile screen with a larger portrait and a cleaner frame.
+- Your personalized card also appears throughout Tenkaichi Budokai Online wherever your name was shown.
+- Pick any RGB color for your online name and banner.
+- Upload profile photos and banners up to 10 MB. Club members can upload a GIF from the same Profile Photo button. Character portraits are listed using the game's language, and failed uploads can be retried.
+- Player cards stay visible on the Modern HUD. Show or hide player cards and their ping separately in F1 → UI.
+- Open F1 → UI → Customize HUD to move battle HUD elements, including online profile cards and Tag Team indicators. Your layout saves when you release an element.
+- Added the BT4 unlock code to the main menu. Hold L1 + R1 and enter ↘, Triangle, ↙, Triangle, ↑ on the D-pad.
+- Equip up to four emotes in **F1 → Cheats**. Stand still, hold **L1 / LB** to open the wheel, choose with the left stick and release to play. All playable characters can use the wheel. Move to cancel.
+- Added Celebrate Me and audio for Celebrate Me and Gangnam Style. Nearby players can hear these tracks, and battle music resumes when the emote ends.
+- Ginyu's Body Change now swaps both fighters and their outfits together. Both players return to combat with control of their new fighter.
+
+<!-- bt4-update:en
+- Sharper profile photos and expanded Ranked match cards with points, wins, and losses.
+- Move battle HUD elements from F1 → UI → Customize HUD.
+- The original BT4 unlock code is now available from the main menu.
+- Hold L1 / LB while standing still to open the emote wheel. Select with the left stick and release to play.
+- Fixed the online fighter swap after Ginyu's Body Change.
+-->
+<!-- bt4-update:es
+- Fotos de perfil más nítidas y tarjetas de Ranked con puntos, victorias y derrotas.
+- Mueve los elementos de combate desde F1 → UI → Personalizar HUD.
+- El truco de desbloqueo de BT4 ya está disponible en el menú principal.
+- Mantén L1 / LB sin moverte para abrir la rueda de emotes. Elige con la palanca izquierda y suelta para usarlo.
+- Corregido el intercambio de luchadores al usar el Cambio de cuerpo de Ginyu en línea.
+-->
+<!-- bt4-update:pt
+- Fotos de perfil mais nítidas e cartões ranqueados com pontos, vitórias e derrotas.
+- Mova os elementos de combate em F1 → UI → Personalizar HUD.
+- O código de desbloqueio de BT4 está disponível no menu principal.
+- Segure L1 / LB sem se mover para abrir a roda de emotes. Use o analógico esquerdo para escolher e solte para executar.
+- Corrigida a troca de lutadores ao usar a Troca de Corpo do Ginyu online.
+-->
+
+# BT4decomp 0.1.39.6 R3 1.1
+
+- Click the left stick (L3) to cycle through enemies and allies in Tag Team.
+- Added optional rollback and a minimum input delay setting for online Tag Team. Fixed issues with fusion timers and restoring fighters after separation.
+- Tournament players have 60 seconds to confirm they are ready when called for their match.
+- Improved joining public matches as a spectator and returning to the lobby afterward.
+- Voice chat now starts in listening mode with the microphone muted.
+- Added customizable player profiles and a Ko-fi pass for animated avatars and banners. Player cards now show connection latency during online battles.
+- Updated the random fighter selection and the default battle soundtrack in Duel.
+- Added four configurable emote slots and Xbox button prompts to the native controller options.
+- Added Time Nest autosave, restored the opening beam clash against Toppo, and widened Corrupted Zamasu's victory shot.
+- Fixed a battle lockup after Ginyu's Body Change. His Tagoma outfit is now selectable as his third costume.
+- Goku (End) now carries his selected outfit into Ultra Instinct and back when he reverts.
+- Updated fighter balance in Online and Training, including Ki recovery, Blast recharge, move costs, and giant follow-ups.
+- Reduced normal melee damage by 10% for giants in Online and Training. Great Ape Baby, Hirudegarn, and Cell Max keep their current damage.
+- Improved Smooth Motion during fast camera movement.
+
+Update from the game menu before playing online. Everyone in the room needs the same version.
+
+<!-- bt4-update:en
+- Press L3 to switch targets in Tag Team. Online Tag Team now supports optional rollback and minimum input delay.
+- Customize your online player card and see connection latency during battles.
+- Tournament players now have 60 seconds to confirm they are ready.
+- Updated random fighter and music selection. Added four emote slots and Time Nest autosave.
+-->
+<!-- bt4-update:es
+- Pulsa L3 para cambiar de objetivo en Tag Team. El modo online ahora admite rollback opcional y retraso mínimo de entrada.
+- Personaliza tu tarjeta de jugador y consulta la latencia durante los combates en línea.
+- En torneos, los jugadores tienen 60 segundos para confirmar que están listos.
+- Mejoramos la selección aleatoria de luchador y música. Añadimos cuatro espacios para gestos y autoguardado en el Nido del Tiempo.
+-->
+<!-- bt4-update:pt
+- Pressione L3 para trocar de alvo no Tag Team. O modo online agora oferece rollback opcional e atraso mínimo de entrada.
+- Personalize seu cartão de jogador e veja a latência durante as partidas online.
+- Nos torneios, os jogadores têm 60 segundos para confirmar que estão prontos.
+- Atualizamos a seleção aleatória de lutadores e músicas. Adicionamos quatro espaços para gestos e salvamento automático no Ninho do Tempo.
+-->
+
 # BT4decomp 0.1.39.6 R3
 
 - Character select now plays a random track each time you open it, across offline and online modes.

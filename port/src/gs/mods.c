@@ -27,6 +27,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,6 +54,7 @@
 #include "bundled_mods_r58_tag_hotfix2.h"
 #include "bundled_modern_hud_hotfix3.h"
 #include "tag_hud.h"
+#include "../../../include/hud_placement.h"
 
 extern unsigned gPortVBlanks;                     /* plat_stub.c */
 extern volatile int gUiPresentW, gUiPresentH;     /* gs_draw.c: the game's picture in the window */
@@ -756,7 +758,11 @@ static int l_hud_portrait(lua_State *L) {
     }
     c->i0 = side - 1;
 #ifdef BT4_TAG_TEAM_EXPANDED
-    { int actor=(int)opt_num(L,6,"actor",0);if(actor>=1&&actor<=10)c->i0=actor+1; }
+    extern int Port_TagBattleRenderActive(void);
+    if (Port_TagBattleRenderActive()) {
+        const int actor = (int)opt_num(L, 6, "actor", 0);
+        if (actor >= 1 && actor <= 10) c->i0 = actor + 1;
+    }
 #endif
     c->i1 = (int)opt_num(L, 6, "member", 0) - 1;
     band = opt_str(L, 6, "band", "colour");
@@ -817,6 +823,28 @@ static int l_hud_actor_anchor(lua_State *L){
     return 0;
 }
 static int l_hud_unanchor(lua_State *L){hud_cmd(MODS_CMD_UNANCHOR);return 0;}
+static int l_hud_place(lua_State *L) {
+    static const struct { const char *name; int group; } groups[] = {
+        {"gauges",HUD_PLACE_GAUGE_1},{"team",HUD_PLACE_TEAM_1},{"combo",HUD_PLACE_COMBO_1},
+        {"clock",HUD_PLACE_CLOCK},{"tag_gauges",HUD_PLACE_TAG_GAUGE_1},
+        {"tag_allies",HUD_PLACE_TAG_ALLIES_1},{"tag_clock",HUD_PLACE_TAG_CLOCK}
+    };
+    int group=HUD_PLACE_NONE;
+    if(!lua_isnoneornil(L,1)){
+        const char *name=luaL_checkstring(L,1);
+        const int player=(int)luaL_optinteger(L,2,1);
+        if(player<1||player>2)return luaL_argerror(L,2,"expected player 1 or 2");
+        for(size_t i=0;i<sizeof(groups)/sizeof(groups[0]);i++){
+            if(strcmp(name,groups[i].name)!=0)continue;
+            group=groups[i].group;
+            if(group!=HUD_PLACE_CLOCK&&group!=HUD_PLACE_TAG_CLOCK)group+=player-1;
+            break;
+        }
+    }
+    ModsCmd *c=hud_cmd(MODS_CMD_HUD_PLACEMENT);
+    if(c)c->i0=group;
+    return 0;
+}
 static int l_hud_hide_game(lua_State *L) {
     int n = lua_gettop(L), k;
     for (k = 1; k <= n; k++) {
@@ -867,6 +895,7 @@ static void push_hud(lua_State *L) {
                                    {"path", l_hud_path}, {"text", l_hud_text}, {"image", l_hud_image},
                                    {"portrait", l_hud_portrait}, {"clip", l_hud_clip}, {"unclip", l_hud_unclip},
                                     {"actor_anchor", l_hud_actor_anchor}, {"unanchor", l_hud_unanchor},
+                                    {"place", l_hud_place},
                                    {"band", l_hud_band}, {"glow", l_hud_glow},
                                    {"hide_game", l_hud_hide_game}, {NULL, NULL}};
     lua_getfield(L, LUA_REGISTRYINDEX, "bt3_hud");
@@ -1378,6 +1407,13 @@ static void upgrade_bundled_text(const char *source, const char *folder, char **
     char path[512], *replacement;
     long count = 0;
     int match = !strcmp(folder,"skill_list") && *size == sizeof(kSkillList0394) && !memcmp(*text,kSkillList0394,*size);
+    if (!strcmp(folder,"modern_hud") && *size==32853) {
+        /* Stock R3/R3.1 script as shipped. Leave player-edited scripts alone. */
+        uint64_t hash=UINT64_C(14695981039346656037);
+        for (long i=0;i<*size;i++)
+            hash=(hash^(unsigned char)(*text)[i])*UINT64_C(1099511628211);
+        match=hash==UINT64_C(0xb99d1ee247555951);
+    }
     struct Stock { const char *name; const unsigned char *data; long size; } stock[] = {
         {"modern_hud", kR2_modern_hud, sizeof(kR2_modern_hud)},
         {"modern_hud", kPublicR58_modern_hud, sizeof(kPublicR58_modern_hud)-1},

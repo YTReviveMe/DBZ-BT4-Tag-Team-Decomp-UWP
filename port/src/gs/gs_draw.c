@@ -41,6 +41,7 @@ static uint32_t sPresentationObject;
 #include "menu_labels.h"      /* European menu art and native language selector pictures */
 #include "mods.h"             /* the look script mods ask for (bt3.look) */
 #include "tag_menu_movie.h"
+#include "../../../include/hud_placement.h"
 #include <math.h>
 
 /* Stage-name overlay: defined here (C) so both the renderer (gs_gpu.c) and the game's menu (menu_c_e.c) can
@@ -487,7 +488,7 @@ static uint32_t clut_hash(uint32_t cbp, uint32_t cpsm, uint32_t count) {
    next to the program the first time and kept, at the PNG's own size, so it is drawn at full resolution and in the
    game's own order. */
 #include "../../../include/menu/tbo_art.h"
-#define TBO_NAME(id, name) name,
+#define TBO_NAME(id, name) [id] = name,
 static const char *const kTboNames[TBO_ART_COUNT] = {TBO_ART_LIST(TBO_NAME)};
 #undef TBO_NAME
 static GsTex sTboTex[TBO_ART_COUNT];
@@ -668,6 +669,8 @@ static void tag_movie_idle(void) {
     }
 }
 
+#include "../../include/bt4_dios_tube.h"
+
 static GsTex tbo_texture(uint32_t id) {
     char path[1024] = {0};
     SDL_Surface *png = NULL, *rgba = NULL;
@@ -680,6 +683,20 @@ static GsTex tbo_texture(uint32_t id) {
     GsTex *cached;
     unsigned char *missing;
     int languageArt = id >= TBO_LANG_BG && id <= TBO_LANG_ARROW_RIGHT;
+
+    if(id>=TBO_DIOS_GIF&&id<TBO_DIOS_GIF+BT4_DIOS_LIMIT){
+        const unsigned slot=id-TBO_DIOS_GIF;
+        static GsTex previews[BT4_DIOS_LIMIT];
+        static unsigned generations[BT4_DIOS_LIMIT],frames[BT4_DIOS_LIMIT];
+        static uint32_t pixels[BT4_DIOS_GIF_W*BT4_DIOS_GIF_H];
+        if(Port_DiosPreviewPixels(slot,&generations[slot],&frames[slot],pixels)){
+            if(!previews[slot])previews[slot]=sBackend->texCreate(BT4_DIOS_GIF_W,BT4_DIOS_GIF_H,GS_TEXFMT_RGBA8,1);
+            uint32_t *upload=previews[slot]?malloc(sizeof(pixels)):NULL;
+            if(upload){memcpy(upload,pixels,sizeof(pixels));sBackend->texUpload(previews[slot],0,BT4_DIOS_GIF_W,BT4_DIOS_GIF_H,GS_TEXFMT_RGBA8,upload,sizeof(pixels));}
+            else generations[slot]=0;
+        }
+        return previews[slot]?previews[slot]:gsWhite;
+    }
 
     if(id>=TBO_RANKED_BALL_BASE&&id<TBO_RANKED_BALL_BASE+8){
         unsigned ball=id-TBO_RANKED_BALL_BASE;
@@ -712,29 +729,60 @@ static GsTex tbo_texture(uint32_t id) {
         id=TBO_TAG_ART; /* silhouette poster while the first frame is decoded */
     }
 
-    if(id==TBO_MAIN_ONLINE_OFF||id==TBO_MAIN_ONLINE_ON||id==TBO_MAIN_TAG_OFF||id==TBO_MAIN_TAG_ON){
-        static GsTex lettering[2][2];
-        static int tried[2];
-        int tag=id==TBO_MAIN_TAG_OFF||id==TBO_MAIN_TAG_ON;
-        int selected=id==TBO_MAIN_ONLINE_ON||id==TBO_MAIN_TAG_ON;
-        if(!tried[tag]){
+    if(id==TBO_MAIN_ONLINE_OFF||id==TBO_MAIN_ONLINE_ON||id==TBO_MAIN_TAG_OFF||id==TBO_MAIN_TAG_ON||
+       id==TBO_MAIN_ZW_OFF||id==TBO_MAIN_ZW_ON){
+        static GsTex lettering[3][2];
+        static int tried[3];
+        static const char *labels[]={"Tenkaichi Budokai Online","Tag Team","Z Warriors"};
+        int item=(id==TBO_MAIN_ZW_OFF||id==TBO_MAIN_ZW_ON)?2:id==TBO_MAIN_TAG_OFF||id==TBO_MAIN_TAG_ON;
+        int selected=id==TBO_MAIN_ONLINE_ON||id==TBO_MAIN_TAG_ON||id==TBO_MAIN_ZW_ON;
+        if(!tried[item]){
             extern int MenuLabels_Bt4MainItem(const char *,const char *,unsigned char **);
             unsigned char *pics[2]={0};const char *root=getenv("BT3_DATA");
-            if(MenuLabels_Bt4MainItem(root?root:"gamedata",tag?"Tag Team":"Tenkaichi Budokai Online",pics))for(int k=0;k<2;k++){
+            const char *dump=getenv("BT4_RENDER_TEST")&&item==2?getenv("BT4_NATIVE_LABEL_DUMP"):NULL;
+            if(dump&&getenv("BT4_NATIVE_LABEL_ROOT"))root=getenv("BT4_NATIVE_LABEL_ROOT");
+            if(MenuLabels_Bt4MainItem(root?root:"gamedata",labels[item],pics))for(int k=0;k<2;k++){
+                if(dump){
+                    char path[1024];
+                    snprintf(path,sizeof(path),"%s-%d.rgba",dump,k);
+                    SDL_SaveFile(path,pics[k],512*32*4);
+                }
                 for(int i=0;i<512*32;i++)pics[k][i*4+3]=(pics[k][i*4+3]*128u+127)/255;
-                lettering[tag][k]=tbo_upload((uint32_t*)pics[k],512,32); /* upload owns the pixels */
+                lettering[item][k]=tbo_upload((uint32_t*)pics[k],512,32); /* upload owns the pixels */
+            }else if(item==2){
+                extern uint8_t *MenuText_LineRender(int,const char*,int,int,int*,int*,int*);
+                int width=0,height=0,baseline=0;
+                uint8_t *letters=MenuText_LineRender(0,labels[item],22,3,&width,&height,&baseline);
+                for(int k=0;k<2;k++){
+                    uint32_t *canvas=calloc(512*32,sizeof(*canvas));
+                    if(!canvas)continue;
+                    if(letters)for(int y=0;y<32;y++)for(int x=0;x<SDL_min(512,width+12);x++){
+                        int v=y-26+baseline,u=x-2-(29-y)/4;
+                        unsigned core=0,outline=0;
+                        if(u>=0&&u<width&&v>=0&&v<height)core=letters[v*width+u];
+                        for(int dy=-2;dy<=2;dy++)for(int dx=-2;dx<=2;dx++)
+                            if(u+dx>=0&&u+dx<width&&v+dy>=0&&v+dy<height)
+                                outline=SDL_max(outline,letters[(v+dy)*width+u+dx]);
+                        if(outline){
+                            const unsigned ink=core*(k?255u:230u)/outline;
+                            canvas[y*512+x]=ink*0x010101u|((outline*128u+127)/255)<<24;
+                        }
+                    }
+                    lettering[item][k]=tbo_upload(canvas,512,32);
+                }
+                free(letters);
             }else for(int k=0;k<2;k++){
                 uint32_t *blank=calloc(1,4);
-                if(blank)lettering[tag][k]=tbo_upload(blank,1,1);
+                if(blank)lettering[item][k]=tbo_upload(blank,1,1);
             }
-            tried[tag]=1;
+            tried[item]=1;
         }
-        return lettering[tag][selected]?lettering[tag][selected]:gsWhite;
+        return lettering[item][selected]?lettering[item][selected]:gsWhite;
     }
     if (id >= TBO_TEXT_BASE && id < TBO_TEXT_BASE + TBO_TEXT_SLOTS) {
         return tbo_text_texture(id);
     }
-    if (id >= TBO_ART_COUNT && !languageArt && !tagEmblem) {
+    if (!languageArt && !tagEmblem && (id >= TBO_ART_COUNT || kTboNames[id] == NULL)) {
         return gsWhite;
     }
     cached = tagEmblem ? &sMainTagEmblem : languageArt ? &sLangTex[id - TBO_LANG_BG] : &sTboTex[id];
@@ -1127,6 +1175,46 @@ static void tex_decode(const TexDecode *d) {
 
 /* GS memory -> an RGBA texture for the current TEX0 (alpha as stored: 0x80 is opaque). The back end makes
    the texture and takes the decoded pixels (freed after it has uploaded them). */
+/* Options has a native controller illustration and a separate strip of eight
+   button glyphs. Match their decoded pixels so the localized action labels
+   elsewhere in the movie are never replaced. */
+static int xbox_options_art(uint32_t *pixels, uint32_t width, uint32_t height) {
+    uint64_t hash = 14695981039346656037ull;
+    const char *name;
+    char path[1024];
+
+    for (uint32_t i=0;i<width*height;++i) {
+        hash = (hash ^ pixels[i]) * 1099511628211ull;
+    }
+    if (height == 128 && hash == 0x6210e0efbf5a35b9ull) name = "xbox_native_controller.png";
+    else if (height == 256 && hash == 0x21f28956992488b2ull) name = "xbox_native_buttons.png";
+    else return 0;
+
+    const char *base = SDL_GetBasePath();
+    snprintf(path,sizeof(path),"%stbo/ui/%s",base ? base : "",name);
+    SDL_Surface *png = SDL_LoadPNG(path);
+    if (!png) {
+        snprintf(path,sizeof(path),"tbo/ui/%s",name);
+        png = SDL_LoadPNG(path);
+    }
+    if (!png) {
+        snprintf(path,sizeof(path),"port/tbo/ui/%s",name);
+        png = SDL_LoadPNG(path);
+    }
+    if (!png) return 0;
+    SDL_Surface *rgba = SDL_ConvertSurface(png,SDL_PIXELFORMAT_RGBA32);
+    SDL_DestroySurface(png);
+    if (!rgba) return 0;
+
+    const int valid = rgba->w == (int)width && rgba->h == (int)height;
+    if (valid) {
+        for (uint32_t y=0;y<height;++y)
+            memcpy(pixels+y*width,(const uint8_t *)rgba->pixels+y*rgba->pitch,width*4u);
+    }
+    SDL_DestroySurface(rgba);
+    return valid;
+}
+
 static GsTex texture_get(int ctx, int menuHd) {
     uint64_t t0 = gGs.tex0[ctx] & 0x1FFFFFFFFFFFFFFFull, texa = gGs.texa;
     uint32_t tbp = t0 & 0x3FFF, tbw = (t0 >> 14) & 0x3F, psm = (t0 >> 20) & 0x3F, tw = 1u << ((t0 >> 26) & 15), th = 1u << ((t0 >> 30) & 15);
@@ -1143,6 +1231,9 @@ static GsTex texture_get(int ctx, int menuHd) {
     int originalBootText = Port_GameProfileMenuActive() && MenuText_IsSharedTexture((int)tbp, (int)cbp);
     int selectedFont = 0;
     uint64_t hdKey = 0;
+    extern int Port_UpdateMenuScreen(void), PortInput_XboxGlyphs(int player);
+    const int xboxOptions = tw == 128 && (th == 128 || th == 256) &&
+                            gPortMenuMode && Port_UpdateMenuScreen() == 39 && PortInput_XboxGlyphs(0);
 
     if (tw > 1024) { tw = 1024; }
     if (th > 1024) { th = 1024; }
@@ -1161,6 +1252,7 @@ static GsTex texture_get(int ctx, int menuHd) {
     gen ^= MenuText_TexKey((int)tw, (int)th, bits <= 8, (int)tbp, (int)cbp, MenuText_RasterScale((int)ceilf(SCALE)));
     if (menuHd) { gen ^= 0xB7404D00u + (uint32_t)sMenuHD; }
     if (originalBootText) { gen ^= 0xB007F017u; }
+    if (xboxOptions) { gen ^= 0x58B04F19u; }
     gen ^= bits <= 8 ? MenuLabels_ArtKey() : 0; /* the chosen language's menu art ready: decoded again */
     int toonSharp = sToonWanted ? Mods_Look()->shading : 0; /* (a fighter's shading ramp, redrawn: its own copy) */
     if (toonSharp > 0) { gen ^= 0x70017000u + (uint32_t)toonSharp * 0x9E3779B1u; }
@@ -1238,7 +1330,7 @@ static GsTex texture_get(int ctx, int menuHd) {
         }
     }
     /* A texture pack still uses the game's source pixels to identify Battle text for widescreen geometry. */
-    px = !replaced || localizedMenu || selectedFont || originalBootText || MenuText_MayHaveBattleTexture((int)tw, (int)th, bits <= 8) ?
+    px = !replaced || localizedMenu || selectedFont || originalBootText || xboxOptions || MenuText_MayHaveBattleTexture((int)tw, (int)th, bits <= 8) ?
          malloc((size_t)tw * th * 4) : NULL;
     if (!replaced && px == NULL) { return gsWhite; }
     {   /* a palette's colours read and expanded once, by the index as stored (8-bit: the GS's order of the 256 entries
@@ -1274,6 +1366,12 @@ static GsTex texture_get(int ctx, int menuHd) {
     }
     if(px==NULL && replaced && !gPortMenuMode && Mods_Look()->energy_light>0)
         texture_light_average(tbp,tbw,psm,tw,th,cbp,cpsm,bits,sTexAvg);
+    if (px != NULL && xboxOptions && xbox_options_art(px,tw,th)) {
+        replaced = 0;
+        packWait = -1;
+        rw = tw;
+        rh = th;
+    }
     if (px != NULL && !replaced && bits <= 8) {
         MenuLabels_ArtSwap((unsigned char *)px, (int)tw, (int)th); /* the European picture, in the chosen language */
     }
@@ -2074,6 +2172,7 @@ static int presentation_hud(void) {
 }
 extern int PortHud_Hidden(void);
 static int sHudScope;
+static int sHudPlacement;
 extern int Mods_HudHidden(void);
 void GsGpu_Draw(int type, int ctx, const GsVertex *v) {
     if(presentation_hud() && PortHud_Hidden())return;
@@ -2098,6 +2197,7 @@ void GsGpu_Draw(int type, int ctx, const GsVertex *v) {
     }
     int battleText = !d.tex_is_target && sLast != NULL && sLast->tex == d.tex && sLast->battleText;
     int tbo = (prim >> 4) & 1 && ((t0 >> 20) & 0x3F) == TBO_PSM; /* a Tenkaichi Budokai Online picture */
+    const int nativeXboxGlyph = tbo && (t0 & 2u);
     if (type == 6 || fst) {
         d.sampler &= 7; /* 2D art: never the smaller copies of a replacement */
     }
@@ -2106,6 +2206,7 @@ void GsGpu_Draw(int type, int ctx, const GsVertex *v) {
         if((gGs.tex1[ctx]&1)&&((t0>>37)&0x3FFF)<TBO_TEXT_BASE)d.sampler&=~8;
         if (((t0 >> 37) & 0x3FFF) >= TBO_TEXT_BASE && getenv("BT4_TEXT_MIPS") != NULL && atoi(getenv("BT4_TEXT_MIPS"))==0) d.sampler &= ~8;
     }
+    if (nativeXboxGlyph) d.sampler |= 2 | 4;
     if ((type == 6 || fst) && !d.tex_is_target && !tbo) {
         /* 2D art: sprites, and triangles with whole-texel coordinates (the logo, HUD pieces drawn as quads):
            texture coordinates per GS pixel (gs.frag). Not for a texture pack's replacement: that has several
@@ -2336,7 +2437,8 @@ void GsGpu_Draw(int type, int ctx, const GsVertex *v) {
     int hudPanel = presentation_hud() && gsAnchor >= 1 && gsAnchor <= 6;
     if (gsAnchor != 20 && Port_IsWide() && (!gPortMenuMode || ((gsAnchor == 9 || (gsAnchor >= 11 && gsAnchor <= 19) || gsAnchor == 23) && Port_MenusWide()) || (gsAnchor == 7 && Port_PageAspectMilli() > 1340) ||
                           (battleText && Port_PageAspectMilli() > 1340)) &&
-        !sWholeFrame && (!d.tex_is_target || hudPanel) && !tbo && (hudPanel || type == 6 || fst || battleText || gsAnchor == 8 || (gPortMenuMode && gsAnchor >= 9)) &&
+        !sWholeFrame && (!d.tex_is_target || hudPanel) && (!tbo || nativeXboxGlyph) &&
+        (hudPanel || type == 6 || fst || battleText || gsAnchor == 8 || (gPortMenuMode && gsAnchor >= 9)) &&
         gsTargets[d.target].fbp == (uint32_t)gGsMainFbp) {
         /* HUD quads keep their layout even when their sheet comes from a render target
            or an animated mask spans most of the page. World effects keep their own rules. */
@@ -2471,6 +2573,16 @@ void GsGpu_Draw(int type, int ctx, const GsVertex *v) {
         }
     }
     d.hud = presentation_hud() ? (uint32_t)(gsAnchor + 1) : 0;
+    if (sHudPlacement && !gPortMenuMode && gsTargets[d.target].fbp == (uint32_t)gGsMainFbp) {
+        int x, y;
+        Port_HudGetOffset(sHudPlacement, &x, &y);
+        if (x || y) {
+            for (uint32_t i = d.first; i < gsVertCount; i++) {
+                gsVerts[i].x += (float)x;
+                gsVerts[i].y += (float)y;
+            }
+        }
+    }
     d.count = gsVertCount - d.first;
     if (lowres_now(d.target)) { /* into a work buffer at the PS2's resolution: its corner (target_lowres) */
         uint32_t k;
@@ -2847,6 +2959,10 @@ static void grade_add(void) {
 static ThaState sTagRenderAnchors;
 int Port_TagRenderAllyAnchor(int pane,int actor,float *x,float *y){return ThaGet(&sTagRenderAnchors,pane,actor,x,y);}
 void GsGpu_Native(int effect) {
+    if (effect >= HUD_PLACEMENT_MARKER && effect < HUD_PLACEMENT_MARKER + HUD_PLACE_COUNT) {
+        sHudPlacement = effect - HUD_PLACEMENT_MARKER;
+        return;
+    }
     if((effect&0xF0000000)==0x40000000){sPresentationObject=(uint32_t)effect&0x0FFFFFFF;return;}
     if(effect==0x70 || effect==0x71){
         sPresentationHudScope=effect==0x70;
@@ -2993,6 +3109,41 @@ static void menu_labels_apply(void) {
 /* Created (with SDL's video subsystem) before the device / the GL context: everything the user can choose
    about it (BT3_WINDOW, BT3_DISPLAY, BT3_FULLSCREEN, the saved settings, the aspect ratio) is decided here,
    so both back ends show the same window. `opengl` requests a window a GL context can be made current on. */
+#if defined(_WIN32) && !defined(BT3_UWP)
+/* The Windows caption normally enters a modal sizing loop inside the SDL event
+ * pump. A captured caption drag keeps processing the normal game loop. */
+static WNDPROC sGameWindowProc;
+static POINT sGameDragStart;
+static RECT sGameDragRect;
+static int sGameDragging;
+
+static LRESULT CALLBACK game_window_proc(HWND hwnd,UINT message,WPARAM wparam,LPARAM lparam){
+    extern int Port_NetSession(void),Port_TagBattleRenderActive(void);
+    const int online=Port_NetSession()||Port_TagBattleRenderActive();
+    if(message==WM_NCLBUTTONDOWN&&wparam==HTCAPTION&&online&&!IsZoomed(hwnd)){
+        if(GetCursorPos(&sGameDragStart)&&GetWindowRect(hwnd,&sGameDragRect)){
+            sGameDragging=1;
+            SetCapture(hwnd);
+            return 0;
+        }
+    }
+    if(message==WM_SYSCOMMAND&&online&&((wparam&0xfff0)==SC_MOVE||(wparam&0xfff0)==SC_SIZE))return 0;
+    if(sGameDragging&&message==WM_MOUSEMOVE){
+        POINT cursor;
+        if(GetCursorPos(&cursor))SetWindowPos(hwnd,NULL,
+            sGameDragRect.left+cursor.x-sGameDragStart.x,sGameDragRect.top+cursor.y-sGameDragStart.y,
+            0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+        return 0;
+    }
+    if(sGameDragging&&(message==WM_LBUTTONUP||message==WM_CANCELMODE||message==WM_CAPTURECHANGED)){
+        sGameDragging=0;
+        if(GetCapture()==hwnd)ReleaseCapture();
+        if(message==WM_LBUTTONUP)return 0;
+    }
+    return CallWindowProcW(sGameWindowProc,hwnd,message,wparam,lparam);
+}
+#endif
+
 SDL_Window *GsDraw_WindowCreate(int opengl) {
     extern int Port_AspectMilli(void);
     float want = (float)Port_AspectMilli() / 1000.0f;
@@ -3058,6 +3209,11 @@ SDL_Window *GsDraw_WindowCreate(int opengl) {
         HINSTANCE module=GetModuleHandleW(NULL);
         HICON large=(HICON)LoadImageW(module,MAKEINTRESOURCEW(1),IMAGE_ICON,GetSystemMetrics(SM_CXICON),GetSystemMetrics(SM_CYICON),LR_SHARED);
         HICON small=(HICON)LoadImageW(module,MAKEINTRESOURCEW(1),IMAGE_ICON,GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON),LR_SHARED);
+        if(hwnd){
+            sGameDragging=0;
+            sGameWindowProc=(WNDPROC)GetWindowLongPtrW(hwnd,GWLP_WNDPROC);
+            if(sGameWindowProc)SetWindowLongPtrW(hwnd,GWLP_WNDPROC,(LONG_PTR)game_window_proc);
+        }
         if(hwnd&&large)SendMessageW(hwnd,WM_SETICON,ICON_BIG,(LPARAM)large);
         if(hwnd&&small)SendMessageW(hwnd,WM_SETICON,ICON_SMALL,(LPARAM)small);
         if(getenv("BT4_RENDER_TEST"))fprintf(stderr,"bt4 game icon: resource=1 large=%d small=%d window=%d\n",large!=NULL,small!=NULL,hwnd!=NULL);
@@ -4562,6 +4718,33 @@ static int interp_reproject(const Vtx *v, float *x, float *y, float *z) {
     return interp_reproject_with(sInterpD, v, x, y, z);
 }
 
+/* Keep every corner of a clipped piece in the same projection. Mixing native
+   and warped corners can open a seam or stretch a sliver across the view. */
+static void interp_place_piece(const Vtx *current, Vtx *out, const InterpEndpoint *previous, int count, float t) {
+    InterpEndpoint points[INTERP_PIECE_MAX * 3];
+    int k;
+    for (k = 0; k < count; ++k) {
+        const Vtx *v = &current[k];
+        const InterpEndpoint *old = &previous[k];
+        InterpEndpoint *p = &points[k];
+        if (sInterpHaveDt) {
+            float span = 40.0f + 3.0f * sInterpCamMove;
+            if (!interp_reproject_with(sInterpDt, v, &p->x, &p->y, &p->z) ||
+                !(fabsf(p->x - v->x) <= span && fabsf(p->y - v->y) <= span) ||
+                !(p->z >= 0.0f && p->z <= 1.0f)) return;
+        } else {
+            p->x = old->x + (v->x - old->x) * t;
+            p->y = old->y + (v->y - old->y) * t;
+            p->z = old->z + (v->z - old->z) * t;
+        }
+    }
+    for (k = 0; k < count; ++k) {
+        out[k].x = points[k].x;
+        out[k].y = points[k].y;
+        out[k].z = points[k].z;
+    }
+}
+
 static int sInterpTrust; /* the piece is of a kind known to stand still in the world: no further questions */
 /* Moves a piece by the camera's change. 0 = not possible (it keeps this picture's place). */
 static int interp_piece_camera(const InterpPrim *c, float t) {
@@ -4628,26 +4811,15 @@ static int interp_piece_camera(const InterpPrim *c, float t) {
             return 0;
         }
     }
+    InterpEndpoint previous[INTERP_PIECE_MAX * 3];
+    for (k = 0; k < nv; ++k) previous[k] = (InterpEndpoint){x[k], y[k], z[k]};
     if (sInterpPlanBuilding) {
         uint32_t piece = (uint32_t)(c - sInterpPrims);
         sInterpPlanMode[piece] = 2;
         sInterpPlanView[piece] = (int16_t)sInterpViewLoaded;
-        for (k = 0; k < nv; k++) {
-            sInterpPlanPoint[c->first + k] = (InterpEndpoint){x[k], y[k], z[k]};
-        }
+        memcpy(&sInterpPlanPoint[c->first], previous, nv * sizeof(*previous));
     }
-    for (k = 0; k < nv; k++) {
-        float xt, yt, zt;
-        if (sInterpHaveDt && interp_reproject_with(sInterpDt, &cv[k], &xt, &yt, &zt)) {
-            ov[k].x = xt; /* where the camera, part of its way, sees the corner */
-            ov[k].y = yt;
-            ov[k].z = zt;
-        } else {
-            ov[k].x = x[k] + (cv[k].x - x[k]) * t;
-            ov[k].y = y[k] + (cv[k].y - y[k]) * t;
-            ov[k].z = z[k] + (cv[k].z - z[k]) * t;
-        }
-    }
+    interp_place_piece(cv, ov, previous, nv, t);
     return 1;
 }
 static unsigned gInterpWhy[5]; /* no like-drawn triangle before; all too far; 2D with another piece of texture; standing still; (spare) */
@@ -5247,18 +5419,18 @@ static void interp_plan_apply(float t) {
             }
         }
         int nv = c->tris * 3;
+        if (mode == 2) {
+            interp_place_piece(&gsVerts[c->first], &sInterpBlendVerts[c->first],
+                               &sInterpPlanPoint[c->first], nv, t);
+            continue;
+        }
         for (int k = 0; k < nv; k++) {
             const Vtx *v = &gsVerts[c->first + k];
             Vtx *o = &sInterpBlendVerts[c->first + k];
             const InterpEndpoint *p = &sInterpPlanPoint[c->first + k];
-            float x, y, z;
-            if (mode == 2 && sInterpHaveDt && interp_reproject_with(sInterpDt, v, &x, &y, &z)) {
-                o->x = x; o->y = y; o->z = z;
-            } else {
-                o->x = p->x + (v->x - p->x) * t;
-                o->y = p->y + (v->y - p->y) * t;
-                o->z = p->z + (v->z - p->z) * t;
-            }
+            o->x = p->x + (v->x - p->x) * t;
+            o->y = p->y + (v->y - p->y) * t;
+            o->z = p->z + (v->z - p->z) * t;
         }
     }
 }
@@ -5648,6 +5820,7 @@ static uint64_t sInterpCostNs;
 static void interp_forget(void) {
     sInterpPlanFrame=~0u;
     sInterpNext = sInterpPrevCount = sInterpPrevPrimCount = sInterpPrevVertCount = 0;
+    sInterpRepeat = 0;
     sInterpHaveCam = sInterpHaveD = sInterpHaveDt = 0;
     sInterpViewCount = 0;
     sInterpViewLoaded = -1;
@@ -5958,8 +6131,7 @@ void GsGpu_FrameEnd(void) {
         if (sInterpNext != 0) {
             GsGpu_InterpPump(0, 1);
         }
-        sInterpPrevCount = 0;
-        sInterpPrevPrimCount = 0;
+        interp_forget();
         gsVertCount = gsVuVertCount = gsVuIdxCount = gsVuUniCount = gsDrawCount = 0;
         skip_decide();
         return;
@@ -5981,6 +6153,10 @@ void GsGpu_FrameEnd(void) {
             /* An explicit native-30 choice is not an obsolete profile. */
             gsInterp = getenv("BT3_INTERP") != NULL ? atoi(getenv("BT3_INTERP")) : Port_Setting("interp", 4);
             gsInterp = gsInterp < 0 ? 0 : gsInterp > 4 ? 4 : gsInterp;
+        }
+        /* History recorded before Smooth Motion was disabled is too old to blend. */
+        if (gsInterp == 0 && (sInterpPrevCount || sInterpPrevPrimCount || sInterpNext)) {
+            interp_forget();
         }
         /* Allocate the interpolation history only when it is actually enabled,
            including when enabled later from F1. Native rendering needs none. */

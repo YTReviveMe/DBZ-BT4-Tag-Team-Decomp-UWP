@@ -515,8 +515,8 @@ int Port_TagDataFingerprint(unsigned long long *out){
     extern int Port_BuildIdentity(unsigned long long *);
     const int status=Port_BuildIdentity(out);
 #ifdef BT4_TAG_TEAM_EXPANDED
-    /* Directional targeting uses the camera during the shared simulation. */
-    if(status==1&&out)*out^=0x54414743414D3033ull;
+    /* Target switching is synchronized gameplay. Keep older clients out of these rooms. */
+    if(status==1&&out)*out^=0x54414743414D3034ull;
 #endif
     return status;
 }
@@ -688,7 +688,7 @@ int Port_TagStartTraining(void){
 }
 
 void Port_TagOpenListedWithRules(int size,int limit,int delay,const char *name,uint64_t content,unsigned rules,int listed){
-    delay=0; /* Tag Team no longer adds a user-configured simulation delay. */
+    if(configured_quick || delay<0 || delay>12)delay=0;
     if(configured_ffa&&configured_quick)size=3;
 
     if(local_room){
@@ -1111,10 +1111,15 @@ int Port_TagAttacks(void){return 1;}
 
 unsigned Port_TagSeed(void){return state.seed;}
 
+int Port_TagRoomDelay(void){return state.delay;}
+
 int Port_TagDelay(void){
     int lead=1,full=1,margin=0,total,ping=Port_TagPing();
     if(local_room||solo_cpu_fight()||!tag_paced)return state.delay;
-    if((tag_direct_route||peer_mode)&&member==state.host)return tag_backlog();
+    if((tag_direct_route||peer_mode)&&member==state.host){
+        total=state.delay+tag_backlog();
+        return total>120?120:total;
+    }
     /* Use estimated one-way relay time, not the full RTT. The Worker reports
      * late seats in each authoritative frame; that feedback raises this margin
      * only when this player's input actually misses a deadline. */
@@ -1127,7 +1132,9 @@ int Port_TagDelay(void){
     }
     /* New input belongs to the live server timeline even while this client
      * consumes old authoritative history after a local stall. */
-    total=lead+margin+tag_backlog();
+    total=lead+margin;
+    if(total<state.delay)total=state.delay;
+    total+=tag_backlog();
     return total>120?120:total;
 }
 
@@ -1291,6 +1298,66 @@ const char *Port_TagCode(void){return room_code;}
 
 const char *Port_TagError(void){return error;}
 
+/* A direction is an enum. Preserve the newest direction across a delay
+ * change, and keep a left-stick click pending independently of that choice. */
+static unsigned tag_merge_target_input(unsigned previous, unsigned current){
+    unsigned direction=current&0x0e;
+    if(direction==0||direction>8)direction=previous&0x0e;
+    return (current&0x30)|direction|((previous|current)&1u);
+}
+
+/* Keep the authoritative cursor and local input outside the rewindable simulation. */
+#define TAG_ROLL_MAX 4
+typedef struct TagRollbackState {
+    int limit, hasLast;
+    uint32_t resendBefore, replayUntil;
+    unsigned replayAudioFrom;
+    TtInputFrame history[TT_INPUT_HISTORY];
+    struct LocalFrame { uint32_t frame; int valid; unsigned char pad[TT_PAD_BYTES]; } local[TT_INPUT_HISTORY];
+    unsigned char last[TT_MAX_PLAYERS][TT_PAD_BYTES];
+} TagRollbackState;
+static TagRollbackState tagRoll;
+
+void Port_TagRollbackReset(void) {
+    extern int Port_Setting(const char *,int), Port_RollCan(void);
+    memset(&tagRoll,0,sizeof(tagRoll));
+    int limit=Port_Setting("tag_net_rollback",0);
+    if(limit>0 && limit<=TAG_ROLL_MAX && Port_TagSeat()>=0 && !solo_cpu_fight() && Port_RollCan())
+        tagRoll.limit=limit;
+}
+
+static void tag_roll_local(uint32_t frame,const unsigned char *pad) {
+    if(!tagRoll.limit)return;
+    struct LocalFrame *slot=&tagRoll.local[frame%TT_INPUT_HISTORY];
+    slot->frame=frame;slot->valid=1;memcpy(slot->pad,pad,TT_PAD_BYTES);
+}
+
+int Port_TagRollbackEnabled(void) {return tagRoll.limit!=0;}
+int Port_TagRollbackReplay(void) {return tagRoll.replayUntil!=0;}
+void Port_TagRollbackStop(void) {
+    extern int gPortResim;
+    if(tagRoll.replayUntil) gPortResim=0;
+    tagRoll.limit=0;
+    tagRoll.replayUntil=0;
+}
+int Port_TagRollbackSkipSend(uint32_t frame) {return tagRoll.limit && frame<tagRoll.resendBefore;}
+int Port_TagRollbackUnconfirmed(uint32_t executed) {return tagRoll.limit && executed>received.next;}
+
+static void tag_roll_rewind(uint32_t first,uint32_t frame) {
+    extern int gPortResim;extern unsigned gPortVBlanks;
+    extern void Port_RollBack(int depth);
+    tagRoll.replayUntil=frame;
+    tagRoll.replayAudioFrom=gPortVBlanks-2u*(frame-first);
+    gPortResim=1;
+    if(getenv("BT4_RENDER_TEST")&&getenv("BT4_TAG_ROLL_AUDIT"))
+        fprintf(stderr,"tag rollback: rewound %u frame(s) at %u\n",frame-first,first);
+    Port_RollBack(frame-first);
+    abort();
+}
+
+void Port_TagRollbackFence(uint32_t frame) {
+    if (Port_TagRollbackUnconfirmed(frame)) tag_roll_rewind(received.next,frame);
+}
 int Port_TagSendInput(uint32_t frame,const unsigned char pad[TT_PAD_BYTES]){
     /* The original camera distance affects native targeting angles. Carry the
      * owner's choice with the shared input, never read a local preference on
@@ -1325,7 +1392,9 @@ int Port_TagSendInput(uint32_t frame,const unsigned char pad[TT_PAD_BYTES]){
         if(tag_input_sent&&frame<=tag_input_latest){
             /* A shrinking lead cannot replace an immutable submitted frame.
              * Retain short taps for the next writable frame instead. */
-            tag_pending_buttons|=Ttw_Read(pad);tag_pending_l3|=pad[6]&15;tag_pending_skip|=pad[8];tag_pending_coop|=pad[17]&13;return 1;
+            tag_pending_buttons|=Ttw_Read(pad);
+            tag_pending_l3=tag_merge_target_input(tag_pending_l3,pad[6]);
+            tag_pending_skip|=pad[8];tag_pending_coop|=pad[17]&13;return 1;
         }
         next=tag_input_sent?tag_input_latest+1:frame;
         if(!tag_input_sent)tag_input_first=frame;
@@ -1336,9 +1405,11 @@ int Port_TagSendInput(uint32_t frame,const unsigned char pad[TT_PAD_BYTES]){
             if(next<frame){memcpy(packet+16,tag_input_pad,TT_PAD_BYTES);packet[22]&=0x30;packet[24]=0;}
             else{
                 memcpy(packet+16,pad,TT_PAD_BYTES);Ttw_Write(packet+16,Ttw_Read(pad)|tag_pending_buttons);
-                packet[22]|=tag_pending_l3;packet[24]|=tag_pending_skip;packet[33]|=tag_pending_coop;
+                packet[22]=tag_merge_target_input(tag_pending_l3,pad[6]);
+                packet[24]|=tag_pending_skip;packet[33]|=tag_pending_coop;
             }
             request(packet);if(state.phase!=TT_FIGHT)return 0;
+            tag_roll_local(next,packet+16);
         }
         memcpy(tag_input_pad,pad,TT_PAD_BYTES);
         tag_pending_coop=0;tag_pending_buttons=tag_pending_l3=tag_pending_skip=0;
@@ -1346,8 +1417,135 @@ int Port_TagSendInput(uint32_t frame,const unsigned char pad[TT_PAD_BYTES]){
     }
     Ttw_Request(packet,TTW_INPUT,state.epoch);Ttw_Write(packet+12,frame);memcpy(packet+16,pad,TT_PAD_BYTES);
     request(packet);
+    if(state.phase==TT_FIGHT)tag_roll_local(frame,packet+16);
     return state.phase==TT_FIGHT;
 
+}
+
+/* Loopback regression fixture. Keep replay controls outside the game snapshot. */
+enum { TAG_REPLAY_FIRST = 800, TAG_REPLAY_DEPTH = 3 };
+static struct {
+    unsigned char pad[TAG_REPLAY_DEPTH][TT_MAX_PLAYERS][TT_PAD_BYTES];
+    unsigned checksum;
+    int phase;
+} tag_replay_audit;
+
+void Port_TagReplayAuditReset(void) {
+    tag_replay_audit.phase = 0;
+}
+
+int Port_TagReplayAuditAtCheck(unsigned frame) {
+    return frame == TAG_REPLAY_FIRST + TAG_REPLAY_DEPTH - 1 && tag_replay_audit.phase < 2;
+}
+
+int Port_TagReplayAuditActive(void) {
+    return tag_replay_audit.phase == 1;
+}
+
+int Port_TagReplayAuditInput(unsigned frame, unsigned char out[TT_MAX_PLAYERS][TT_PAD_BYTES]) {
+    if (!Port_TagReplayAuditActive() || frame <= TAG_REPLAY_FIRST || frame >= TAG_REPLAY_FIRST + TAG_REPLAY_DEPTH) return 0;
+    memcpy(out, tag_replay_audit.pad[frame - TAG_REPLAY_FIRST], sizeof(tag_replay_audit.pad[0]));
+    return 1;
+}
+
+void Port_TagReplayAuditRecord(unsigned frame, const unsigned char pad[TT_MAX_PLAYERS][TT_PAD_BYTES]) {
+    extern int Port_RollCan(void), Port_RollSave(void), gPortResim;
+    if (tag_replay_audit.phase || frame < TAG_REPLAY_FIRST || frame >= TAG_REPLAY_FIRST + TAG_REPLAY_DEPTH) return;
+    if (!Port_RollCan()) {
+        fprintf(stderr, "tag replay test failed: missing executable snapshots\n");
+        exit(3);
+    }
+    memcpy(tag_replay_audit.pad[frame - TAG_REPLAY_FIRST], pad, sizeof(tag_replay_audit.pad[0]));
+    if (Port_RollSave()) gPortResim = 1;
+}
+
+void Port_TagReplayAuditCheck(unsigned frame, unsigned checksum) {
+    extern void Port_RollBack(int depth);
+    extern int gPortResim;
+    if (!Port_TagReplayAuditAtCheck(frame)) return;
+    if (!tag_replay_audit.phase) {
+        tag_replay_audit.phase = 1;
+        tag_replay_audit.checksum = checksum;
+        gPortResim = 1;
+        Port_RollBack(TAG_REPLAY_DEPTH);
+        abort();
+    }
+    tag_replay_audit.phase = 2;
+    gPortResim = 0;
+    fprintf(stderr, "tag replay test: frames=%d original=%08x replay=%08x\n",
+        TAG_REPLAY_DEPTH, tag_replay_audit.checksum, checksum);
+    if (tag_replay_audit.checksum != checksum) exit(3);
+}
+
+int Port_TagTakeFrame(unsigned char out[TT_MAX_PLAYERS][TT_PAD_BYTES]);
+
+static void tag_roll_confirm(uint32_t frame,const unsigned char pad[TT_MAX_PLAYERS][TT_PAD_BYTES]) {
+    TtInputFrame *slot=&tagRoll.history[frame%TT_INPUT_HISTORY];
+    slot->frame=frame;slot->mask=2;
+    memcpy(slot->pad,pad,sizeof(slot->pad));memcpy(tagRoll.last,pad,sizeof(tagRoll.last));
+    tagRoll.hasLast=1;
+}
+
+void Port_TagRollbackReconcile(uint32_t frame) {
+    extern int gPortResim;extern unsigned gPortVBlanks;
+    extern void PortSe_RunAgainEnds(unsigned first,unsigned live);
+    unsigned char truth[TT_MAX_PLAYERS][TT_PAD_BYTES];
+    uint32_t first=frame;
+    if(!tagRoll.limit)return;
+    if(tagRoll.replayUntil){
+        if(frame<tagRoll.replayUntil)return;
+        PortSe_RunAgainEnds(tagRoll.replayAudioFrom,gPortVBlanks);
+        tagRoll.replayUntil=0;gPortResim=0;
+    }
+    while(received.next<frame){
+        uint32_t index=received.next;
+        TtInputFrame *slot=&tagRoll.history[index%TT_INPUT_HISTORY];
+        if(!Port_TagTakeFrame(truth))break;
+        if(first==frame && (slot->frame!=index || slot->mask!=1 ||
+                memcmp(slot->pad,truth,received.seats*TT_PAD_BYTES))) first=index;
+        tag_roll_confirm(index,truth);
+    }
+    if(first<frame)tag_roll_rewind(first,frame);
+}
+
+int Port_TagRollbackGet(uint32_t frame,int allow,unsigned char pad[TT_MAX_PLAYERS][TT_PAD_BYTES]) {
+    extern int Port_RollSave(void),gPortResim;extern unsigned gPortVBlanks;
+    extern void PortSe_BlankBegins(unsigned);
+    if(!tagRoll.limit)return Port_TagTakeFrame(pad);
+    TtInputFrame *slot=&tagRoll.history[frame%TT_INPUT_HISTORY];
+    if(slot->frame==frame&&slot->mask==2){
+        memcpy(pad,slot->pad,sizeof(slot->pad));gPortResim=Port_TagRollbackReplay();
+        return 1;
+    }
+    if(frame==received.next&&Port_TagTakeFrame(pad)){
+        tag_roll_confirm(frame,pad);
+        gPortResim=Port_TagRollbackReplay();
+        if(!gPortResim)PortSe_BlankBegins(gPortVBlanks);
+        return 1;
+    }
+    if(tagRoll.replayUntil || !allow || !tagRoll.hasLast || frame-received.next>=(unsigned)tagRoll.limit){
+        gPortResim=0;
+        return 0;
+    }
+    /* Save before applying the guessed controls. The transport continues monotonically. */
+    if(Port_RollSave())return Port_TagRollbackGet(frame,0,pad);
+    memcpy(pad,tagRoll.last,sizeof(tagRoll.last));
+    for(int seat=0;seat<received.seats;++seat){
+        pad[seat][6]&=0x30;pad[seat][8]=0; /* no predicted targeting or sequence presses */
+    }
+    const int local=Port_TagSeat();
+    const struct LocalFrame *submitted=&tagRoll.local[frame%TT_INPUT_HISTORY];
+    if(local>=0&&submitted->valid&&submitted->frame==frame)memcpy(pad[local],submitted->pad,TT_PAD_BYTES);
+    slot=&tagRoll.history[frame%TT_INPUT_HISTORY];
+    slot->frame=frame;slot->mask=1;memcpy(slot->pad,pad,sizeof(slot->pad));
+    PortSe_BlankBegins(gPortVBlanks);
+    if(getenv("BT4_RENDER_TEST")&&getenv("BT4_TAG_ROLL_AUDIT")&&frame%60==0)
+        fprintf(stderr,"tag rollback: predicted frame %u\n",frame);
+    return 1;
+}
+
+void Port_TagRollbackSent(uint32_t frame){
+    if(tagRoll.limit && frame>=tagRoll.resendBefore)tagRoll.resendBefore=frame+1;
 }
 
 int Port_TagTakeFrame(unsigned char out[TT_MAX_PLAYERS][TT_PAD_BYTES]){

@@ -385,6 +385,11 @@ s32 BtlHit_CheckGrab(HitChr *a, HitChr *b) {
     BtlChar_ClearFlag(a, 0x4C);
     BtlChar_ClearFlag(a, 0x4D);
     n = BtlMember_GetActive(b)->costume;
+#ifdef PORT
+    if (n >= 8) { /* a new fighter's costume code (port_mods.h) */
+        n = (n - 8) & 3;
+    }
+#endif
     n = BtlHit_FormIndex(n, BtlMember_GetActiveGauge(b));
     if (BtlParam_GetFlags(b) & (0x1000000 << n)) {
         return 0;
@@ -1267,10 +1272,15 @@ void BtlHit_ApplyHit(HitChr *atk) {
         BtlChar_SetHeldFlag(atk, 0x5C);
         return;
     }
-    if (react == 0x14) {
-        if (BtlParam_GetFlags(atk) & 0x200) {
-            react = 0x25;
+    if (react == 0x14 || (kind == 0x55 && react == 0x25)) {
+        s32 slam = react == 0x25 || (BtlParam_GetFlags(atk) & 0x200) != 0;
+#ifdef PORT
+        extern s32 PortWarrior_GrabSlam(void *obj, s32 original);
+        if (kind == 0x55) {
+            slam = PortWarrior_GrabSlam(BtlChar_GetObj(atk), slam);
         }
+#endif
+        react = slam ? 0x25 : 0x14;
     }
 #ifdef BT4_TAG_TEAM_EXPANDED
     {extern s32 TagRelay_Reaction(s32,s32,s32,s32);extern f32 TagRelay_LaunchYaw(s32,s32,f32);

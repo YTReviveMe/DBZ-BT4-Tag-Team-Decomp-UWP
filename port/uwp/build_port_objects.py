@@ -60,6 +60,7 @@ def compile_cpp(source):
            "/DBT3_UWP=1", "/DBT4_TAG_TEAM_EXPANDED=1", "/DNOMINMAX", "/DIMGUI_ENABLE_TEST_ENGINE", "/DWINAPI_FAMILY=WINAPI_FAMILY_APP",
            "/D_CRT_SECURE_NO_WARNINGS", f"/I{SDL}",
            f"/I{ROOT / 'port/third_party/imgui'}", f"/I{ROOT / 'port/src/gs'}",
+           f"/I{ROOT / 'port/include'}",
            f"/I{GEN}", f"/Fo{obj}", str(source)]
     completed = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
     return source.name, completed.stderr if completed.returncode else ""
